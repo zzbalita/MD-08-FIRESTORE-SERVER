@@ -118,9 +118,15 @@ exports.addToCart = async (req, res) => {
     });
 
     if (existing) {
+      const nextQty = existing.quantity + Number(quantity);
+      if (variant.quantity < nextQty) {
+        return res.status(400).json({
+          message: `Sản phẩm ${name} (${packageName}) chỉ còn ${variant.quantity} trong kho.`,
+        });
+      }
       await prisma.cartItem.update({
         where: { id: existing.id },
-        data: { quantity: existing.quantity + Number(quantity) },
+        data: { quantity: nextQty },
       });
     } else {
       await prisma.cartItem.create({
@@ -193,7 +199,7 @@ exports.updateCartItem = async (req, res) => {
       const variant = product.variations.find(
         (v) => v.packageName === item.packageName
       );
-      if (!variant || variant.quantity < quantity) {
+      if (!variant || variant.quantity < Number(quantity)) {
         return res.status(400).json({
           message: `Sản phẩm ${item.name} không đủ hàng. Còn lại: ${variant?.quantity || 0}`,
         });

@@ -70,6 +70,7 @@ model Admin {
 
 model Staff {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  staffCode String?  @unique @map("staff_code") @db.VarChar(32)
   username  String?  @unique @db.VarChar(100)
   name      String   @db.VarChar(255)
   email     String   @unique @db.VarChar(255)
@@ -327,6 +328,10 @@ model Order {
   paymentMethod        String   @map("payment_method") @db.VarChar(32) // cash | momo | vnpay
   totalAmount          Decimal  @map("total_amount") @db.Decimal(14, 2)
   status               String   @default("pending") @db.VarChar(32) // pending | confirmed | delivered
+  handledById          String?  @map("handled_by_id") @db.Uuid
+  handledByCode        String?  @map("handled_by_code") @db.VarChar(32)
+  handledByName        String?  @map("handled_by_name") @db.VarChar(255)
+  handledByRole        String?  @map("handled_by_role") @db.VarChar(32) // staff | admin
   paymentTransactionId String?  @map("payment_transaction_id")
   paymentPayType       String?  @map("payment_pay_type")
   paymentMomoResponse  Json?    @map("payment_momo_response")
@@ -340,6 +345,7 @@ model Order {
 
   @@index([userId])
   @@index([status])
+  @@index([handledById])
   @@index([createdAt(sort: Desc)])
   @@map("orders")
 }

@@ -5,11 +5,19 @@ const { serializeStaff, isUuid } = require("../utils/serialize");
 exports.listStaff = async (req, res) => {
   console.log("=== listStaff called ===");
   try {
-    const { status } = req.query;
+    const { status, staffCode, q } = req.query;
     const where = {};
 
     if (status) {
       where.status = status;
+    }
+    const queryId = (staffCode || q || "").trim();
+    if (queryId) {
+      if (isUuid(queryId)) {
+        where.id = queryId;
+      } else {
+        where.staffCode = { contains: queryId, mode: "insensitive" };
+      }
     }
 
     console.log("Query:", where);

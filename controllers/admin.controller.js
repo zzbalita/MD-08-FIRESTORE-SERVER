@@ -70,11 +70,24 @@ exports.register = async (req, res) => {
 
     const hashedPassword = await hashPassword(password);
 
+    // Generate unique sequential staff code (e.g. NV001, NV002, ...)
+    const existingCodes = await prisma.staff.findMany({
+      where: { staffCode: { not: null } },
+      select: { staffCode: true },
+    });
+    let maxNum = 0;
+    for (const row of existingCodes) {
+      const m = /^NV(\d+)$/i.exec(row.staffCode || "");
+      if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+    }
+    const staffCode = `NV${String(maxNum + 1).padStart(3, "0")}`;
+
     console.log("=== REGISTER DEBUG ===");
     console.log("Saving to table: staffs");
 
     const newStaff = await prisma.staff.create({
       data: {
+        staffCode,
         username: normalizedUsername || null,
         password: hashedPassword,
         name: normalizedName,

@@ -15,6 +15,11 @@ const {
   pickProductId,
 } = require("../utils/serialize");
 const { priceOrderItems, PricingError } = require("../utils/orderPricing");
+const {
+  StockError,
+  reserveStock,
+  releaseStock,
+} = require("../utils/stockReservation");
 
 const ORDER_INCLUDE = {
   items: {
@@ -165,30 +170,44 @@ exports.createCashOrder = async (req, res) => {
     // Online methods must go through their own payment flow (e.g. /vnpay-order).
     const method = "cash";
 
-    const savedOrder = await prisma.$transaction(async (tx) => {
-      const order = await tx.order.create({
-        data: {
-          userId: user_id,
-          shipFullName: shipping.fullName,
-          shipPhoneNumber: shipping.phone,
-          shipProvince: shipping.province,
-          shipDistrict: shipping.district,
-          shipWard: shipping.ward,
-          shipStreet: shipping.street,
-          shippingFee: shipping_fee,
-          paymentMethod: method,
-          totalAmount: total_amount,
-          status: "pending",
-          items: {
-            create: normalizedItems,
-          },
-        },
-        include: ORDER_INCLUDE,
-      });
+    let savedOrder;
+    try {
+      savedOrder = await prisma.$transaction(async (tx) => {
+        // Atomically deduct stock at checkout (WHERE quantity >= qty)
+        // so concurrent buyers can never oversell the last items.
+        for (const oi of normalizedItems) {
+          await reserveStock(tx, oi.productId, oi.packageName, oi.quantity, oi.name);
+        }
 
-      await clearUserCart(tx, user_id);
-      return order;
-    });
+        const order = await tx.order.create({
+          data: {
+            userId: user_id,
+            shipFullName: shipping.fullName,
+            shipPhoneNumber: shipping.phone,
+            shipProvince: shipping.province,
+            shipDistrict: shipping.district,
+            shipWard: shipping.ward,
+            shipStreet: shipping.street,
+            shippingFee: shipping_fee,
+            paymentMethod: method,
+            totalAmount: total_amount,
+            status: "pending",
+            items: {
+              create: normalizedItems,
+            },
+          },
+          include: ORDER_INCLUDE,
+        });
+
+        await clearUserCart(tx, user_id);
+        return order;
+      });
+    } catch (stockErr) {
+      if (stockErr instanceof StockError) {
+        return res.status(stockErr.status).json({ message: stockErr.message });
+      }
+      throw stockErr;
+    }
 
     console.log("✅ Đã lưu đơn hàng thành công:", savedOrder.id);
 
@@ -316,16 +335,52 @@ exports.updateOrderStatus = async (req, res) => {
       });
     }
 
+    // Look up the staff/admin handling this order
+    let handlerData = {};
+    if (req.user?.userId && isUuid(req.user.userId)) {
+      if (req.user.role === "staff") {
+        const staff = await prisma.staff.findUnique({
+          where: { id: req.user.userId },
+          select: { id: true, staffCode: true, name: true, username: true },
+        });
+        handlerData = {
+          handledById: req.user.userId,
+          handledByCode: staff?.staffCode || null,
+          handledByName: staff?.name || staff?.username || "Nhân viên",
+          handledByRole: "staff",
+        };
+      } else {
+        const admin = await prisma.admin.findUnique({
+          where: { id: req.user.userId },
+          select: { id: true, name: true, username: true },
+        });
+        handlerData = {
+          handledById: req.user.userId,
+          handledByCode: "ADMIN",
+          handledByName: admin?.name || admin?.username || "Admin",
+          handledByRole: "admin",
+        };
+      }
+    }
+
     let updatedOrder;
     try {
       updatedOrder = await prisma.$transaction(async (tx) => {
+        // Stock is already reserved/deducted at add-to-cart / order creation time;
+        // on confirmation we only increment sold count.
         if (currentStatus === "pending" && newStatus === "confirmed") {
-          await decrementStockForOrder(tx, order.items);
+          for (const item of order.items) {
+            if (!item.productId) continue;
+            await tx.product.update({
+              where: { id: item.productId },
+              data: { sold: { increment: item.quantity } },
+            });
+          }
         }
 
         return tx.order.update({
           where: { id },
-          data: { status: newStatus },
+          data: { status: newStatus, ...handlerData },
           include: ORDER_INCLUDE,
         });
       });
@@ -368,8 +423,11 @@ exports.cancelOrder = async (req, res) => {
 // ==========================================
 exports.getAllOrders = async (req, res) => {
   try {
-    const { status, sort } = req.query;
-    const where = status ? { status } : {};
+    const { status, sort, handledById, handledByCode } = req.query;
+    const where = {};
+    if (status) where.status = status;
+    if (handledById && isUuid(handledById)) where.handledById = handledById;
+    if (handledByCode) where.handledByCode = { equals: String(handledByCode).trim(), mode: "insensitive" };
     const orders = await prisma.order.findMany({
       where,
       include: ORDER_INCLUDE,

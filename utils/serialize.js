@@ -166,6 +166,8 @@ function serializeStaff(staff) {
   return {
     _id: id,
     id,
+    staffCode: staff.staffCode ?? null,
+    staff_code: staff.staffCode ?? null,
     username: staff.username,
     name: staff.name,
     email: staff.email,
@@ -247,6 +249,18 @@ function serializeOrder(order) {
     payment_method: order.paymentMethod ?? order.payment_method,
     total_amount: numberish(order.totalAmount ?? order.total_amount),
     status: order.status,
+    handled_by: order.handledById
+      ? {
+          id: order.handledById,
+          code: order.handledByCode ?? null,
+          name: order.handledByName ?? null,
+          role: order.handledByRole ?? null,
+        }
+      : null,
+    handledById: order.handledById ?? null,
+    handledByCode: order.handledByCode ?? null,
+    handledByName: order.handledByName ?? null,
+    handledByRole: order.handledByRole ?? null,
     payment_info: {
       transaction_id: order.paymentTransactionId ?? order.payment_info?.transaction_id,
       pay_type: order.paymentPayType ?? order.payment_info?.pay_type,
