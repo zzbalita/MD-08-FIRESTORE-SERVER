@@ -323,9 +323,19 @@ exports.getOrderStatistics = async (req, res) => {
         }
       }
     } else {
-      // With a full date range, show every day (zero-filled) so gaps are visible
-      const keys = isYmd(from) && isYmd(to)
-        ? enumerateDays(from, to)
+      // With a full date range, show every day (zero-filled) so gaps are visible.
+      // When no range is given, cap the daily chart to the last 30 days so old
+      // far-past orders don't stretch the chart into a flat line.
+      let rangeFrom = isYmd(from) ? from : null;
+      let rangeTo = isYmd(to) ? to : null;
+      if (!rangeFrom && !rangeTo) {
+        rangeTo = vnToday();
+        const d = new Date(`${rangeTo}T00:00:00Z`);
+        d.setUTCDate(d.getUTCDate() - 29);
+        rangeFrom = d.toISOString().slice(0, 10);
+      }
+      const keys = rangeFrom && rangeTo
+        ? enumerateDays(rangeFrom, rangeTo)
         : [...buckets.keys()].sort();
       trend = keys.map((key) => {
         const item = buckets.get(key) || { orders: 0, revenue: 0, cost: 0 };
