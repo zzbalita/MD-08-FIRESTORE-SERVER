@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const ctrl = require('../controllers/comment.controller');
 const auth = require('../middlewares/authMiddleware'); // Middleware của bạn
+const authAdmin = require('../middlewares/authAdmin');
 const authAdminOrStaff = require('../middlewares/authAdminOrStaff');
 
 // Log để chắc chắn file này đang chạy
@@ -39,7 +40,7 @@ router.delete('/:commentId', auth, ctrl.remove);
 // Đường dẫn sẽ là: GET /api/comments/admin/all
 router.get('/admin/all', authAdminOrStaff, ctrl.adminListAll);
 
-// Admin xóa comment bất kỳ
-router.delete('/admin/:commentId', authAdminOrStaff, ctrl.adminRemove);
+// Chỉ Admin mới được xóa đánh giá khi có lý do vi phạm cụ thể
+router.delete('/admin/:commentId', authAdmin, ctrl.adminRemove);
 
 module.exports = router;

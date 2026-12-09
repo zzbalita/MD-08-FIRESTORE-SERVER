@@ -90,6 +90,13 @@ exports.adminListAll = async (req, res) => {
 exports.adminRemove = async (req, res) => {
   try {
     const { commentId } = req.params;
+    const reason = String(req.body?.reason || req.query?.reason || '').trim();
+    if (reason.length < 5) {
+      return res.status(400).json({
+        message: 'Chỉ được xóa đánh giá khi vi phạm quy định. Vui lòng nhập lý do cụ thể (ít nhất 5 ký tự).',
+      });
+    }
+    console.log(`[REVIEW_DELETE] admin=${req.user?.userId} commentId=${commentId} reason="${reason}"`);
     const out = await svc.adminRemove(commentId);
     res.status(200).json(out);
   } catch (err) {
