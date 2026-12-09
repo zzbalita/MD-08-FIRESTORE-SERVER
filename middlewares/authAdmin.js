@@ -15,7 +15,7 @@ module.exports = (req, res, next) => {
       return res.status(403).json({ message: "Không có quyền truy cập (admin)" });
     }
 
-    req.user = { userId: decoded.userId, role: decoded.role };
+    req.user = { id: decoded.userId, userId: decoded.userId, role: decoded.role };
     next();
   } catch (err) {
     return res.status(403).json({ message: "Token không hợp lệ" });

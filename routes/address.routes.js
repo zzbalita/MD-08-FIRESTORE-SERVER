@@ -1,67 +1,90 @@
-const express = require('express');
+const express = require("express");
 const router = express.Router();
-const addressController = require('../controllers/address.controller');
-const authMiddleware = require('../middlewares/authMiddleware'); 
-const Address = require('../models/Address');
+const addressController = require("../controllers/address.controller");
+const authMiddleware = require("../middlewares/authMiddleware");
+const { prisma } = require("../config/prisma");
+const { serializeAddress, isUuid } = require("../utils/serialize");
 
 // Áp dụng middleware xác thực cho tất cả route bên dưới
 router.use(authMiddleware);
 
 // Thêm địa chỉ mới (gắn tự động userId từ token)
-router.post('/', addressController.addAddress);
+router.post("/", addressController.addAddress);
 
 // Lấy tất cả địa chỉ của user (dựa vào token)
-router.get('/', addressController.getAddressesByUser);
+router.get("/", addressController.getAddressesByUser);
 
-// Cập nhật địa chỉ
-router.put('/:id', addressController.updateAddress);
-
-
-
-// Xóa địa chỉ
-router.delete('/:id', addressController.deleteAddress);
-
-// Lấy địa chỉ mặc định
-router.get('/default', async (req, res) => {
+// Lấy địa chỉ mặc định (trước /:id)
+router.get("/default", async (req, res) => {
   try {
-    const defaultAddress = await Address.findOne({
-      user_id: req.user.userId,
-      is_default: true,
+    const userId = req.user.userId;
+    if (!isUuid(userId)) {
+      return res.status(200).json(null);
+    }
+
+    const defaultAddress = await prisma.address.findFirst({
+      where: {
+        userId,
+        isDefault: true,
+      },
     });
 
-    // Nếu không có địa chỉ mặc định, trả về null
     if (!defaultAddress) {
       return res.status(200).json(null);
     }
 
-    // Nếu có thì trả về như bình thường
-    res.json(defaultAddress);
+    res.json(serializeAddress(defaultAddress));
   } catch (error) {
-    console.error('Lỗi:', error);
-    res.status(500).json({ message: 'Lỗi server' });
+    console.error("Lỗi:", error);
+    res.status(500).json({ message: "Lỗi server" });
   }
 });
 
-
-// Cập nhật địa chỉ mặc định
-router.put('/:id/set-default', async (req, res) => {
+// Cập nhật địa chỉ mặc định (trước /:id)
+router.put("/:id/set-default", async (req, res) => {
   try {
     const userId = req.user.userId;
     const addressId = req.params.id;
 
-    // Bỏ cờ mặc định ở tất cả địa chỉ của user
-    await Address.updateMany({ user_id: userId }, { is_default: false });
+    if (!isUuid(userId) || !isUuid(addressId)) {
+      return res.status(404).json({ message: "Không tìm thấy địa chỉ" });
+    }
 
-    // Gán địa chỉ mới là mặc định
-    const updated = await Address.findByIdAndUpdate(addressId, { is_default: true }, { new: true });
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.address.updateMany({
+        where: { userId },
+        data: { isDefault: false },
+      });
 
-    res.json(updated);
+      const address = await tx.address.findFirst({
+        where: { id: addressId, userId },
+      });
+      if (!address) return null;
+
+      return tx.address.update({
+        where: { id: addressId },
+        data: { isDefault: true },
+      });
+    });
+
+    if (!updated) {
+      return res.status(404).json({ message: "Không tìm thấy địa chỉ" });
+    }
+
+    res.json(serializeAddress(updated));
   } catch (error) {
-    console.error('Lỗi:', error);
-    res.status(500).json({ message: 'Lỗi cập nhật địa chỉ mặc định' });
+    console.error("Lỗi:", error);
+    res.status(500).json({ message: "Lỗi cập nhật địa chỉ mặc định" });
   }
 });
-// Lấy đại chỉ theo id 
-router.get('/:id', addressController.getAddressById);
+
+// Cập nhật địa chỉ
+router.put("/:id", addressController.updateAddress);
+
+// Xóa địa chỉ
+router.delete("/:id", addressController.deleteAddress);
+
+// Lấy địa chỉ theo id
+router.get("/:id", addressController.getAddressById);
 
 module.exports = router;

@@ -1,10 +1,27 @@
-const Admin = require("../models/Admin");
-const Staff = require("../models/Staff");
+const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const User = require("../models/User");
-const OtpCode = require("../models/otp.model");
+const { prisma } = require("../config/prisma");
 const sendMail = require("../utils/sendMail");
+
+async function hashPassword(password) {
+  return bcrypt.hash(password, 10);
+}
+
+async function upsertOtpByKey(key, code, expiresAt) {
+  const existing = await prisma.otpCode.findFirst({
+    where: { phoneNumber: key },
+  });
+  if (existing) {
+    return prisma.otpCode.update({
+      where: { id: existing.id },
+      data: { code, expiresAt },
+    });
+  }
+  return prisma.otpCode.create({
+    data: { phoneNumber: key, code, expiresAt },
+  });
+}
 
 // ĐĂNG KÝ - Tất cả đăng ký mới đều vào Staff collection
 exports.register = async (req, res) => {
@@ -19,50 +36,60 @@ exports.register = async (req, res) => {
   }
 
   try {
-    // Check duplicates in both Admin and Staff collections
-    const existingAdminPhone = await Admin.findOne({ phone: normalizedPhone });
-    const existingStaffPhone = await Staff.findOne({ phone: normalizedPhone });
+    const existingAdminPhone = await prisma.admin.findUnique({
+      where: { phone: normalizedPhone },
+    });
+    const existingStaffPhone = await prisma.staff.findUnique({
+      where: { phone: normalizedPhone },
+    });
     if (existingAdminPhone || existingStaffPhone) {
       return res.status(400).json({ message: "Số điện thoại đã được sử dụng" });
     }
 
-    const existingAdminEmail = await Admin.findOne({ email: normalizedEmail });
-    const existingStaffEmail = await Staff.findOne({ email: normalizedEmail });
+    const existingAdminEmail = await prisma.admin.findUnique({
+      where: { email: normalizedEmail },
+    });
+    const existingStaffEmail = await prisma.staff.findUnique({
+      where: { email: normalizedEmail },
+    });
     if (existingAdminEmail || existingStaffEmail) {
       return res.status(400).json({ message: "Email đã được sử dụng" });
     }
 
     if (normalizedUsername) {
-      const existingAdminUsername = await Admin.findOne({ username: normalizedUsername });
-      const existingStaffUsername = await Staff.findOne({ username: normalizedUsername });
+      const existingAdminUsername = await prisma.admin.findUnique({
+        where: { username: normalizedUsername },
+      });
+      const existingStaffUsername = await prisma.staff.findUnique({
+        where: { username: normalizedUsername },
+      });
       if (existingAdminUsername || existingStaffUsername) {
         return res.status(400).json({ message: "Username đã tồn tại" });
       }
     }
 
-    const hashedPassword = await bcrypt.hash(password, 10);
-
-    // Create new staff in Staff collection (NOT Admin)
-    const newStaff = new Staff({
-      username: normalizedUsername,
-      password: hashedPassword,
-      name: normalizedName,
-      email: normalizedEmail,
-      phone: normalizedPhone,
-      role: "staff",
-      status: "pending",
-    });
+    const hashedPassword = await hashPassword(password);
 
     console.log("=== REGISTER DEBUG ===");
-    console.log("Saving to collection:", Staff.collection.name);
-    
-    await newStaff.save();
-    
-    console.log("Saved staff _id:", newStaff._id);
+    console.log("Saving to table: staffs");
+
+    const newStaff = await prisma.staff.create({
+      data: {
+        username: normalizedUsername || null,
+        password: hashedPassword,
+        name: normalizedName,
+        email: normalizedEmail,
+        phone: normalizedPhone,
+        role: "staff",
+        status: "pending",
+      },
+    });
+
+    console.log("Saved staff id:", newStaff.id);
     console.log("=== END DEBUG ===");
 
-    res.status(201).json({ 
-      message: "Đăng ký thành công! Vui lòng chờ admin phê duyệt trước khi đăng nhập." 
+    res.status(201).json({
+      message: "Đăng ký thành công! Vui lòng chờ admin phê duyệt trước khi đăng nhập."
     });
   } catch (error) {
     console.error("Register error:", error);
@@ -70,22 +97,20 @@ exports.register = async (req, res) => {
   }
 };
 
-// ĐĂNG NHẬP - Check both Admin and Staff collections
+// ĐĂNG NHẬP - Check both Admin and Staff
 exports.login = async (req, res) => {
   const { password } = req.body;
   const phone = (req.body.phone || "").trim();
 
   try {
-    // First check Admin collection
-    let account = await Admin.findOne({ phone });
+    let account = await prisma.admin.findUnique({ where: { phone } });
     let isAdminAccount = true;
-    
-    // If not found in Admin, check Staff collection
+
     if (!account) {
-      account = await Staff.findOne({ phone });
+      account = await prisma.staff.findUnique({ where: { phone } });
       isAdminAccount = false;
     }
-    
+
     if (!account) {
       return res.status(400).json({ message: "Tài khoản không tồn tại" });
     }
@@ -95,7 +120,6 @@ exports.login = async (req, res) => {
       return res.status(400).json({ message: "Sai mật khẩu" });
     }
 
-    // Check status for staff accounts
     if (!isAdminAccount) {
       const status = account.status || "pending";
       if (status === "pending") {
@@ -107,7 +131,7 @@ exports.login = async (req, res) => {
     }
 
     const token = jwt.sign(
-      { userId: account._id, role: account.role },
+      { userId: account.id, role: account.role },
       process.env.JWT_SECRET,
       { expiresIn: "1d" }
     );
@@ -138,11 +162,11 @@ exports.changePassword = async (req, res) => {
   try {
     let account;
     if (userRole === "admin") {
-      account = await Admin.findById(userId);
+      account = await prisma.admin.findUnique({ where: { id: userId } });
     } else {
-      account = await Staff.findById(userId);
+      account = await prisma.staff.findUnique({ where: { id: userId } });
     }
-    
+
     if (!account) {
       return res.status(404).json({ message: "Không tìm thấy tài khoản" });
     }
@@ -152,9 +176,19 @@ exports.changePassword = async (req, res) => {
       return res.status(400).json({ message: "Mật khẩu cũ không đúng" });
     }
 
-    const hashedPassword = await bcrypt.hash(newPassword, 10);
-    account.password = hashedPassword;
-    await account.save();
+    const hashedPassword = await hashPassword(newPassword);
+
+    if (userRole === "admin") {
+      await prisma.admin.update({
+        where: { id: userId },
+        data: { password: hashedPassword },
+      });
+    } else {
+      await prisma.staff.update({
+        where: { id: userId },
+        data: { password: hashedPassword },
+      });
+    }
 
     res.json({ message: "Đổi mật khẩu thành công" });
   } catch (error) {
@@ -163,19 +197,15 @@ exports.changePassword = async (req, res) => {
   }
 };
 
-const generateOTP = () => Math.floor(100000 + Math.random() * 900000).toString();
+const generateOTP = () => crypto.randomInt(100000, 1000000).toString();
 
 exports.sendAdminOtp = async (req, res) => {
-  const normEmail = String(req.body.email || '').trim().toLowerCase();
+  const normEmail = String(req.body.email || "").trim().toLowerCase();
   if (!normEmail) return res.status(400).json({ message: "Email là bắt buộc" });
 
-  // Check Admin, Staff, and User
-  let account = await Admin.findOne({ email: normEmail });
+  let account = await prisma.admin.findUnique({ where: { email: normEmail } });
   if (!account) {
-    account = await Staff.findOne({ email: normEmail });
-  }
-  if (!account && User) {
-    account = await User.findOne({ email: normEmail });
+    account = await prisma.staff.findUnique({ where: { email: normEmail } });
   }
   if (!account) {
     return res.status(404).json({ message: "Email không tồn tại trong hệ thống" });
@@ -185,14 +215,9 @@ exports.sendAdminOtp = async (req, res) => {
   const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
 
   try {
-    await OtpCode.findOneAndUpdate(
-      { email: normEmail },
-      {
-        $set: { code, expiresAt },
-        $setOnInsert: { email: normEmail },
-      },
-      { upsert: true, new: true }
-    );
+    // OtpCode chỉ có phoneNumber — dùng email làm khóa lookup (cắt tối đa 32 ký tự theo schema)
+    const otpKey = normEmail.slice(0, 32);
+    await upsertOtpByKey(otpKey, code, expiresAt);
 
     const html = `
       <h2>Mã xác thực đặt lại mật khẩu:</h2>
@@ -210,8 +235,8 @@ exports.sendAdminOtp = async (req, res) => {
 
 // === XÁC NHẬN OTP & ĐẶT LẠI MẬT KHẨU ===
 exports.resetAdminPassword = async (req, res) => {
-  const normEmail = String(req.body.email || '').trim().toLowerCase();
-  const code = String(req.body.code || '').trim();
+  const normEmail = String(req.body.email || "").trim().toLowerCase();
+  const code = String(req.body.code || "").trim();
   const newPassword = req.body.newPassword;
 
   if (!normEmail || !code || !newPassword) {
@@ -219,7 +244,10 @@ exports.resetAdminPassword = async (req, res) => {
   }
 
   try {
-    const otpRecord = await OtpCode.findOne({ email: normEmail });
+    const otpKey = normEmail.slice(0, 32);
+    const otpRecord = await prisma.otpCode.findFirst({
+      where: { phoneNumber: otpKey },
+    });
     if (!otpRecord || otpRecord.code !== code) {
       return res.status(400).json({ message: "OTP không hợp lệ" });
     }
@@ -227,23 +255,30 @@ exports.resetAdminPassword = async (req, res) => {
       return res.status(400).json({ message: "OTP đã hết hạn" });
     }
 
-    // Check Admin, Staff, User
-    let target = await Admin.findOne({ email: normEmail });
+    let target = await prisma.admin.findUnique({ where: { email: normEmail } });
+    let targetType = "admin";
     if (!target) {
-      target = await Staff.findOne({ email: normEmail });
-    }
-    if (!target && User) {
-      target = await User.findOne({ email: normEmail });
+      target = await prisma.staff.findUnique({ where: { email: normEmail } });
+      targetType = "staff";
     }
     if (!target) {
       return res.status(404).json({ message: "Không tìm thấy tài khoản" });
     }
 
-    const hashed = await bcrypt.hash(newPassword, 10);
-    target.password = hashed;
-    await target.save();
+    const hashed = await hashPassword(newPassword);
+    if (targetType === "admin") {
+      await prisma.admin.update({
+        where: { id: target.id },
+        data: { password: hashed },
+      });
+    } else {
+      await prisma.staff.update({
+        where: { id: target.id },
+        data: { password: hashed },
+      });
+    }
 
-    await OtpCode.deleteOne({ email: normEmail });
+    await prisma.otpCode.deleteMany({ where: { phoneNumber: otpKey } });
 
     return res.json({ message: "✅ Đặt lại mật khẩu thành công" });
   } catch (error) {

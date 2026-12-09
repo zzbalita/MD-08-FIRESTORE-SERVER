@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const ctrl = require('../controllers/comment.controller');
 const auth = require('../middlewares/authMiddleware'); // Middleware của bạn
+const authAdminOrStaff = require('../middlewares/authAdminOrStaff');
 
 // Log để chắc chắn file này đang chạy
 console.log("==> [FILE CHECK] Đang chạy trong routes/comment.routes.js");
@@ -36,9 +37,9 @@ router.delete('/:commentId', auth, ctrl.remove);
 // --- ADMIN ROUTES ---
 // Route mà Admin Web của bạn đang gọi bị 404 là ở đây
 // Đường dẫn sẽ là: GET /api/comments/admin/all
-router.get('/admin/all', auth, ctrl.adminListAll);
+router.get('/admin/all', authAdminOrStaff, ctrl.adminListAll);
 
 // Admin xóa comment bất kỳ
-router.delete('/admin/:commentId', auth, ctrl.adminRemove);
+router.delete('/admin/:commentId', authAdminOrStaff, ctrl.adminRemove);
 
 module.exports = router;

@@ -1,4 +1,8 @@
-const UserStatus = require('../models/UserStatus');
+const { prisma } = require('../config/prisma');
+const { isUuid } = require('../utils/serialize');
+
+// Timeout for considering user offline (2 minutes in milliseconds)
+const OFFLINE_TIMEOUT = 2 * 60 * 1000;
 
 /**
  * Middleware to track user activity for online/offline status
@@ -9,28 +13,41 @@ const userActivityMiddleware = async (req, res, next) => {
     // Only track activity for authenticated users
     if (req.user && req.user.id) {
       const userId = req.user.id;
-      const userType = req.user.role === 0 ? 'admin' : 'user';
-      
+      const role = req.user.role;
+      // role 0 / "admin" → admin; otherwise treat as user for presence
+      const userType =
+        role === 0 || role === 'admin' ? 'admin' : 'user';
+
       // Get device info from headers
       const deviceInfo = req.headers['user-agent'] || null;
       const ipAddress = req.ip || req.connection?.remoteAddress || null;
-      
-      // Find or create user status and update activity
-      // Use updateOne for better performance (no need to fetch document)
-      await UserStatus.findOneAndUpdate(
-        { user_id: userId },
-        {
-          $set: {
-            is_online: true,
-            last_activity: new Date(),
-            user_type: userType,
-            device_info: deviceInfo,
-            ip_address: ipAddress
-          }
+
+      const data = {
+        isOnline: true,
+        lastActivity: new Date(),
+        userType,
+        deviceInfo,
+        ipAddress,
+      };
+
+      // Only attach FKs when the id belongs to that table (staff has no FK)
+      if (isUuid(userId)) {
+        if (role === 0 || role === 'admin') {
+          data.adminId = userId;
+        } else if (role === 1 || typeof role === 'number') {
+          data.userId = userId;
+        }
+      }
+
+      await prisma.userStatus.upsert({
+        where: { userRef: String(userId) },
+        create: {
+          userRef: String(userId),
+          ...data,
         },
-        { upsert: true, new: true }
-      );
-      
+        update: data,
+      });
+
       // Attach status info to request for potential use in controllers
       req.userOnline = true;
     }
@@ -38,7 +55,7 @@ const userActivityMiddleware = async (req, res, next) => {
     // Don't block the request if status update fails
     console.error('Error updating user activity:', error.message);
   }
-  
+
   next();
 };
 
@@ -49,16 +66,34 @@ const userActivityMiddleware = async (req, res, next) => {
 const checkUserOnline = async (req, res, next) => {
   try {
     const targetUserId = req.params.targetUserId || req.body.targetUserId;
-    
+
     if (targetUserId) {
-      const isOnline = await UserStatus.isUserOnline(targetUserId);
-      req.targetUserOnline = isOnline;
+      const where = isUuid(targetUserId)
+        ? {
+            OR: [
+              { userRef: String(targetUserId) },
+              { userId: targetUserId },
+            ],
+          }
+        : { userRef: String(targetUserId) };
+
+      const status = await prisma.userStatus.findFirst({ where });
+      if (!status) {
+        req.targetUserOnline = false;
+      } else {
+        const now = Date.now();
+        const lastActivity = status.lastActivity
+          ? status.lastActivity.getTime()
+          : 0;
+        req.targetUserOnline =
+          status.isOnline && now - lastActivity <= OFFLINE_TIMEOUT;
+      }
     }
   } catch (error) {
     console.error('Error checking user online status:', error.message);
     req.targetUserOnline = false;
   }
-  
+
   next();
 };
 
@@ -68,39 +103,56 @@ const checkUserOnline = async (req, res, next) => {
  */
 const checkOfflineUsers = async (io = null) => {
   try {
-    // Get users who should be marked offline
-    const usersToMarkOffline = await UserStatus.getUsersToMarkOffline();
-    
+    const offlineThreshold = new Date(Date.now() - OFFLINE_TIMEOUT);
+
+    const usersToMarkOffline = await prisma.userStatus.findMany({
+      where: {
+        isOnline: true,
+        lastActivity: { lt: offlineThreshold },
+      },
+      include: { user: true },
+    });
+
     if (usersToMarkOffline.length > 0) {
       console.log(`📴 Marking ${usersToMarkOffline.length} users as offline`);
-      
-      // Mark users offline in database
-      await UserStatus.checkAndSetOfflineUsers();
-      
-      // Emit socket events if io is available
+
+      await prisma.userStatus.updateMany({
+        where: {
+          isOnline: true,
+          lastActivity: { lt: offlineThreshold },
+        },
+        data: {
+          isOnline: false,
+          lastSeen: new Date(),
+          socketIds: [],
+        },
+      });
+
       if (io) {
         for (const userStatus of usersToMarkOffline) {
-          // Emit user offline event
+          const emitUserId =
+            userStatus.userId || userStatus.userRef;
+          const userName = userStatus.user?.fullName || 'User';
+
           io.emit('userOffline', {
-            userId: userStatus.user_id._id || userStatus.user_id,
-            userName: userStatus.user_id?.full_name || 'User',
-            timestamp: new Date()
+            userId: emitUserId,
+            userName,
+            timestamp: new Date(),
           });
-          
-          // Close user's active chat rooms
-          if (userStatus.active_rooms && userStatus.active_rooms.length > 0) {
-            for (const roomId of userStatus.active_rooms) {
+
+          if (userStatus.activeRooms && userStatus.activeRooms.length > 0) {
+            for (const roomId of userStatus.activeRooms) {
               io.to(roomId).emit('userLeftRoom', {
-                userId: userStatus.user_id._id || userStatus.user_id,
+                userId: emitUserId,
                 reason: 'offline',
-                timestamp: new Date()
+                timestamp: new Date(),
               });
             }
           }
         }
       }
     }
-    
+
     return usersToMarkOffline;
   } catch (error) {
     console.error('Error checking offline users:', error.message);
@@ -115,11 +167,11 @@ const checkOfflineUsers = async (io = null) => {
  */
 const startOfflineChecker = (io, intervalMs = 30000) => {
   console.log(`⏱️ Starting offline checker with ${intervalMs / 1000}s interval`);
-  
+
   const intervalId = setInterval(async () => {
     await checkOfflineUsers(io);
   }, intervalMs);
-  
+
   return intervalId;
 };
 
@@ -129,4 +181,3 @@ module.exports = {
   checkOfflineUsers,
   startOfflineChecker
 };
-

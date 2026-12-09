@@ -1,15 +1,22 @@
 const express = require("express");
 const router = express.Router();
 const adminController = require("../controllers/admin.controller");
-const authAdmin = require("../middlewares/authAdmin"); 
+const authAdminOrStaff = require("../middlewares/authAdminOrStaff");
+const {
+  loginLimiter,
+  otpSendLimiter,
+  otpVerifyLimiter,
+  signupLimiter,
+  passwordChangeLimiter,
+} = require("../middlewares/rateLimit");
 
 // Public routes
-router.post("/register", adminController.register);
-router.post("/login", adminController.login);
-router.post("/send-otp", adminController.sendAdminOtp);
-router.post("/reset-password", adminController.resetAdminPassword);
+router.post("/register", signupLimiter, adminController.register);
+router.post("/login", loginLimiter, adminController.login);
+router.post("/send-otp", otpSendLimiter, adminController.sendAdminOtp);
+router.post("/reset-password", otpVerifyLimiter, adminController.resetAdminPassword);
 
-// Protected admin-only route
-router.post("/change-password", authAdmin, adminController.changePassword);
+// Protected route (controller handles both admin and staff accounts)
+router.post("/change-password", authAdminOrStaff, passwordChangeLimiter, adminController.changePassword);
 
 module.exports = router;

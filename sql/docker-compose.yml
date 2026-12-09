@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: firestore-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: firestore
+      POSTGRES_PASSWORD: firestore
+      POSTGRES_DB: firestore
+    ports:
+      - "5432:5432"
+    volumes:
+      - firestore_pg_data:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./label_maps.sql:/docker-entrypoint-initdb.d/02_label_maps.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U firestore -d firestore"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  firestore_pg_data:

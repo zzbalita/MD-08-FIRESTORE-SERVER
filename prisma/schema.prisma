@@ -1,0 +1,549 @@
+// Prisma schema — FireStore MD-08 (PostgreSQL / Neon free)
+// Source of truth aligned with sql/schema.sql
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// -----------------------------------------------------------------------------
+// Auth / accounts
+// -----------------------------------------------------------------------------
+
+model User {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  fullName        String    @map("full_name") @db.VarChar(255)
+  password        String
+  passwordSet     Boolean   @default(false) @map("password_set")
+  dateOfBirth     DateTime? @map("date_of_birth") @db.Date
+  gender          Int       @default(0) @db.SmallInt
+  phoneNumber     String    @unique @map("phone_number") @db.VarChar(32)
+  street          String?
+  ward            String?
+  district        String?
+  province        String?
+  avatarUrl       String?   @map("avatar_url")
+  googleId        String?   @unique @map("google_id") @db.VarChar(255)
+  role            Int       @default(1) @db.SmallInt
+  status          Int       @default(1) @db.SmallInt
+  isAccountLocked Boolean   @default(false) @map("is_account_locked")
+  isOnline        Boolean   @default(false) @map("is_online")
+  lastSeen        DateTime  @default(now()) @map("last_seen") @db.Timestamptz(6)
+  socketId        String?   @map("socket_id")
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  addresses     Address[]
+  cart          Cart?
+  wishlist      Wishlist?
+  orders        Order[]
+  payments      Payment[]
+  comments      Comment[]
+  notifications Notification[]
+  chatRooms     ChatRoom[]
+  sentMessages  ChatMessage[]  @relation("MessageSenderUser")
+  userStatus    UserStatus?
+
+  @@map("users")
+}
+
+model Admin {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  username  String   @unique @db.VarChar(100)
+  password  String
+  name      String?  @db.VarChar(255)
+  email     String   @unique @db.VarChar(255)
+  phone     String   @unique @db.VarChar(32)
+  role      String   @default("admin") @db.VarChar(50)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  chatRooms    ChatRoom[]
+  sentMessages ChatMessage[] @relation("MessageSenderAdmin")
+  userStatus   UserStatus?
+
+  @@map("admins")
+}
+
+model Staff {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  username  String?  @unique @db.VarChar(100)
+  name      String   @db.VarChar(255)
+  email     String   @unique @db.VarChar(255)
+  phone     String   @unique @db.VarChar(32)
+  password  String
+  role      String   @default("staff") @db.VarChar(50)
+  status    String   @default("pending") @db.VarChar(32) // pending | active | disabled
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("staffs")
+}
+
+model OtpCode {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  phoneNumber String   @map("phone_number") @db.VarChar(32)
+  code        String   @db.VarChar(16)
+  expiresAt   DateTime @map("expires_at") @db.Timestamptz(6)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([phoneNumber])
+  @@index([expiresAt])
+  @@map("otp_codes")
+}
+
+// -----------------------------------------------------------------------------
+// Catalog
+// -----------------------------------------------------------------------------
+
+model Category {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String   @db.VarChar(255)
+  slug      String   @unique @db.VarChar(255)
+  status    String   @default("visible") @db.VarChar(32) // visible | hidden
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  products Product[]
+
+  @@map("categories")
+}
+
+model Origin {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String   @db.VarChar(255)
+  slug      String?  @unique @db.VarChar(255)
+  status    String   @default("visible") @db.VarChar(32) // visible | hidden
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  products Product[]
+
+  @@map("origins")
+}
+
+model Package {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String   @unique @db.VarChar(255)
+  status    String   @default("visible") @db.VarChar(32) // visible | hidden
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  variations ProductVariation[]
+
+  @@map("packages")
+}
+
+model DescriptionField {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String   @db.VarChar(255)
+  slug      String?  @unique @db.VarChar(255)
+  status    String   @default("visible") @db.VarChar(32) // visible | hidden
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  values ProductDescriptionValue[]
+
+  @@map("description_fields")
+}
+
+model Product {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name         String    @db.VarChar(255)
+  image        String?
+  categoryId   String?   @map("category_id") @db.Uuid
+  originId     String?   @map("origin_id") @db.Uuid
+  categoryName String?   @map("category_name") @db.VarChar(255)
+  originName   String?   @map("origin_name") @db.VarChar(255)
+  importPrice  Decimal   @map("import_price") @db.Decimal(14, 2)
+  price        Decimal   @db.Decimal(14, 2)
+  quantity     Int       @default(0)
+  sold         Int       @default(0)
+  status       String    @default("on_sale") @db.VarChar(32) // on_sale | out_of_stock | discontinued | deleted
+  isFeatured   Boolean   @default(false) @map("is_featured")
+  isDeleted    Boolean   @default(false) @map("is_deleted")
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  category          Category?                     @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  origin            Origin?                       @relation(fields: [originId], references: [id], onDelete: SetNull)
+  images            ProductImage[]
+  variations        ProductVariation[]
+  descriptionValues ProductDescriptionValue[]
+  cartItems         CartItem[]
+  wishlistItems     WishlistItem[]
+  orderItems        OrderItem[]
+  comments          Comment[]
+  suggestedIn       ChatMessageSuggestedProduct[]
+
+  @@index([price])
+  @@index([sold(sort: Desc)])
+  @@index([categoryId])
+  @@index([originId])
+  @@map("products")
+}
+
+model ProductImage {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  productId String   @map("product_id") @db.Uuid
+  url       String
+  sortOrder Int      @default(0) @map("sort_order")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+  @@map("product_images")
+}
+
+model ProductVariation {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  productId   String   @map("product_id") @db.Uuid
+  packageId   String?  @map("package_id") @db.Uuid
+  packageName String   @map("package_name") @db.VarChar(255)
+  quantity    Int      @default(0)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  product Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  package Package? @relation(fields: [packageId], references: [id], onDelete: SetNull)
+
+  @@unique([productId, packageName])
+  @@index([productId])
+  @@map("product_variations")
+}
+
+model ProductDescriptionValue {
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  productId          String   @map("product_id") @db.Uuid
+  descriptionFieldId String?  @map("description_field_id") @db.Uuid
+  fieldName          String   @map("field_name") @db.VarChar(255)
+  value              String   @default("")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  product          Product           @relation(fields: [productId], references: [id], onDelete: Cascade)
+  descriptionField DescriptionField? @relation(fields: [descriptionFieldId], references: [id], onDelete: SetNull)
+
+  @@index([productId])
+  @@map("product_description_values")
+}
+
+// -----------------------------------------------------------------------------
+// Commerce
+// -----------------------------------------------------------------------------
+
+model Address {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String   @map("user_id") @db.Uuid
+  fullName    String   @map("full_name") @db.VarChar(255)
+  phoneNumber String   @map("phone_number") @db.VarChar(32)
+  province    String   @db.VarChar(255)
+  district    String   @db.VarChar(255)
+  ward        String   @db.VarChar(255)
+  street      String
+  isDefault   Boolean  @default(false) @map("is_default")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("addresses")
+}
+
+model Cart {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String   @unique @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user  User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items CartItem[]
+
+  @@map("carts")
+}
+
+model CartItem {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cartId      String   @map("cart_id") @db.Uuid
+  productId   String   @map("product_id") @db.Uuid
+  name        String   @db.VarChar(255)
+  image       String?
+  packageName String   @map("package_name") @db.VarChar(255)
+  quantity    Int
+  price       Decimal  @db.Decimal(14, 2)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  cart    Cart    @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, productId, packageName])
+  @@index([cartId])
+  @@map("cart_items")
+}
+
+model Wishlist {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String   @unique @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user  User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items WishlistItem[]
+
+  @@map("wishlists")
+}
+
+model WishlistItem {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  wishlistId String   @map("wishlist_id") @db.Uuid
+  productId  String   @map("product_id") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  wishlist Wishlist @relation(fields: [wishlistId], references: [id], onDelete: Cascade)
+  product  Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([wishlistId, productId])
+  @@index([wishlistId])
+  @@map("wishlist_items")
+}
+
+model Order {
+  id                   String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId               String   @map("user_id") @db.Uuid
+  shipFullName         String?  @map("ship_full_name") @db.VarChar(255)
+  shipPhoneNumber      String?  @map("ship_phone_number") @db.VarChar(32)
+  shipProvince         String?  @map("ship_province") @db.VarChar(255)
+  shipDistrict         String?  @map("ship_district") @db.VarChar(255)
+  shipWard             String?  @map("ship_ward") @db.VarChar(255)
+  shipStreet           String?  @map("ship_street")
+  shippingFee          Decimal  @map("shipping_fee") @db.Decimal(14, 2)
+  paymentMethod        String   @map("payment_method") @db.VarChar(32) // cash | momo | vnpay
+  totalAmount          Decimal  @map("total_amount") @db.Decimal(14, 2)
+  status               String   @default("pending") @db.VarChar(32) // pending | confirmed | delivered
+  paymentTransactionId String?  @map("payment_transaction_id")
+  paymentPayType       String?  @map("payment_pay_type")
+  paymentMomoResponse  Json?    @map("payment_momo_response")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user          User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  items         OrderItem[]
+  payments      Payment[]
+  notifications Notification[]
+
+  @@index([userId])
+  @@index([status])
+  @@index([createdAt(sort: Desc)])
+  @@map("orders")
+}
+
+model OrderItem {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId     String   @map("order_id") @db.Uuid
+  productId   String?  @map("product_id") @db.Uuid
+  name        String   @db.VarChar(255)
+  image       String?
+  packageName String?  @map("package_name") @db.VarChar(255)
+  quantity    Int
+  price       Decimal  @db.Decimal(14, 2)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  order   Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+  @@index([productId])
+  @@map("order_items")
+}
+
+model Payment {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orderId        String    @map("order_id") @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  amount         Decimal   @db.Decimal(14, 2)
+  paymentType    String    @default("VNPay") @map("payment_type") @db.VarChar(50)
+  status         String    @default("pending") @db.VarChar(32) // pending | completed | failed | cancelled
+  transactionRef String?   @map("transaction_ref")
+  responseData   Json?     @map("response_data")
+  paymentDate    DateTime? @map("payment_date") @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([orderId])
+  @@index([userId])
+  @@index([status])
+  @@map("payments")
+}
+
+model Comment {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  productId String   @map("product_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  rating    Int      @db.SmallInt
+  content   String   @default("")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([productId, userId])
+  @@index([productId])
+  @@index([userId])
+  @@map("comments")
+}
+
+model Notification {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String   @map("user_id") @db.Uuid
+  type        String   @default("system") @db.VarChar(32) // order | promotion | system
+  title       String   @db.VarChar(255)
+  message     String
+  orderId     String?  @map("order_id") @db.Uuid
+  image       String?
+  productName String?  @map("product_name") @db.VarChar(255)
+  read        Boolean  @default(false)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  order Order? @relation(fields: [orderId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@map("notifications")
+}
+
+model Voucher {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code           String   @unique @db.VarChar(64)
+  discount       Decimal  @db.Decimal(14, 2)
+  expirationDate DateTime @map("expiration_date") @db.Timestamptz(6)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("vouchers")
+}
+
+// -----------------------------------------------------------------------------
+// Chat
+// -----------------------------------------------------------------------------
+
+model ChatRoom {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  roomId                String    @unique @map("room_id") @db.VarChar(255)
+  roomType              String    @default("bot") @map("room_type") @db.VarChar(32) // bot | admin
+  userId                String?   @map("user_id") @db.Uuid
+  userRef               String    @map("user_ref")
+  targetId              String    @map("target_id")
+  adminId               String?   @map("admin_id") @db.Uuid
+  status                String    @default("active") @db.VarChar(32) // active | inactive | closed
+  socketRoom            String    @map("socket_room") @db.VarChar(255)
+  lastActivity          DateTime  @default(now()) @map("last_activity") @db.Timestamptz(6)
+  messageCount          Int       @default(0) @map("message_count")
+  lastMessageText       String?   @map("last_message_text")
+  lastMessageSenderId   String?   @map("last_message_sender_id")
+  lastMessageSenderType String?   @map("last_message_sender_type")
+  lastMessageAt         DateTime? @map("last_message_at") @db.Timestamptz(6)
+  metadata              Json      @default("{}")
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user         User?                 @relation(fields: [userId], references: [id], onDelete: SetNull)
+  admin        Admin?                @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  participants ChatRoomParticipant[]
+  messages     ChatMessage[]
+
+  @@index([userId])
+  @@index([userRef])
+  @@index([roomType])
+  @@index([status])
+  @@index([lastActivity(sort: Desc)])
+  @@map("chat_rooms")
+}
+
+model ChatRoomParticipant {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  chatRoomId String   @map("chat_room_id") @db.Uuid
+  userRef    String   @map("user_ref")
+  userType   String   @default("user") @map("user_type") @db.VarChar(32) // user | admin | guest
+  socketId   String?  @map("socket_id")
+  joinedAt   DateTime @default(now()) @map("joined_at") @db.Timestamptz(6)
+
+  chatRoom ChatRoom @relation(fields: [chatRoomId], references: [id], onDelete: Cascade)
+
+  @@index([chatRoomId])
+  @@map("chat_room_participants")
+}
+
+model ChatMessage {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  roomId        String   @map("room_id") @db.VarChar(255)
+  chatRoomId    String?  @map("chat_room_id") @db.Uuid
+  message       String   @db.VarChar(2000)
+  senderRef     String   @map("sender_ref")
+  senderUserId  String?  @map("sender_user_id") @db.Uuid
+  senderAdminId String?  @map("sender_admin_id") @db.Uuid
+  senderType    String   @map("sender_type") @db.VarChar(32) // user | admin | bot
+  messageType   String   @default("text") @map("message_type") @db.VarChar(32) // text | image | file | system | suggestion
+  botMetadata   Json     @default("{}") @map("bot_metadata")
+  metadata      Json     @default("{}")
+  isRead        Boolean  @default(false) @map("is_read")
+  isDelivered   Boolean  @default(false) @map("is_delivered")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  chatRoom          ChatRoom?                     @relation(fields: [chatRoomId], references: [id], onDelete: Cascade)
+  senderUser        User?                         @relation("MessageSenderUser", fields: [senderUserId], references: [id], onDelete: SetNull)
+  senderAdmin       Admin?                        @relation("MessageSenderAdmin", fields: [senderAdminId], references: [id], onDelete: SetNull)
+  suggestedProducts ChatMessageSuggestedProduct[]
+
+  @@index([roomId, createdAt(sort: Desc)])
+  @@index([chatRoomId, createdAt(sort: Desc)])
+  @@index([senderRef, createdAt(sort: Desc)])
+  @@map("chat_messages")
+}
+
+model ChatMessageSuggestedProduct {
+  messageId String @map("message_id") @db.Uuid
+  productId String @map("product_id") @db.Uuid
+
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  product Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, productId])
+  @@map("chat_message_suggested_products")
+}
+
+model UserStatus {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userRef      String   @unique @map("user_ref")
+  userId       String?  @unique @map("user_id") @db.Uuid
+  adminId      String?  @unique @map("admin_id") @db.Uuid
+  userType     String   @default("user") @map("user_type") @db.VarChar(32) // user | admin | bot
+  isOnline     Boolean  @default(false) @map("is_online")
+  lastActivity DateTime @default(now()) @map("last_activity") @db.Timestamptz(6)
+  lastSeen     DateTime @default(now()) @map("last_seen") @db.Timestamptz(6)
+  socketIds    String[] @default([]) @map("socket_ids")
+  activeRooms  String[] @default([]) @map("active_rooms")
+  deviceInfo   String?  @map("device_info")
+  ipAddress    String?  @map("ip_address") @db.VarChar(64)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user  User?  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  admin Admin? @relation(fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([isOnline])
+  @@index([lastActivity(sort: Desc)])
+  @@index([userType, isOnline])
+  @@map("user_statuses")
+}

@@ -1,8 +1,10 @@
 const express = require("express");
 const router = express.Router();
 const upload = require("../middlewares/upload"); // đã sửa để phân biệt Cloudinary & Local
-const User = require("../models/User");
+const { prisma } = require("../config/prisma");
 const authMiddleware = require("../middlewares/authMiddleware");
+const authAdminOrStaff = require("../middlewares/authAdminOrStaff");
+const { uploadLimiter } = require("../middlewares/rateLimit");
 
 const isProduction = process.env.NODE_ENV === "production";
 const useCloudinary = process.env.USE_CLOUDINARY === "true"; // thêm flag
@@ -20,6 +22,8 @@ const getFileUrl = (file) => {
 // Upload 1 ảnh hoặc nhiều ảnh
 router.post(
   "/",
+  authAdminOrStaff,
+  uploadLimiter,
   upload.fields([
     { name: "image", maxCount: 1 },
     { name: "images", maxCount: 10 },
@@ -40,7 +44,7 @@ router.post(
 );
 
 // Route upload avatar và tự động lưu vào DB
-router.post("/avatar", authMiddleware, upload.single("avatar"), async (req, res) => {
+router.post("/avatar", authMiddleware, uploadLimiter, upload.single("avatar"), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ message: "Không có file được tải lên" });
@@ -48,7 +52,10 @@ router.post("/avatar", authMiddleware, upload.single("avatar"), async (req, res)
 
     const avatarUrl = getFileUrl(req.file);
 
-    await User.findByIdAndUpdate(req.user.userId, { avatar_url: avatarUrl });
+    await prisma.user.update({
+      where: { id: req.user.userId },
+      data: { avatarUrl },
+    });
 
     res.status(200).json({ message: "Cập nhật avatar thành công", url: avatarUrl });
   } catch (error) {

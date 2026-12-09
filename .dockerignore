@@ -1,0 +1,17 @@
+node_modules
+npm-debug.log*
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+tmp
+tmp/**
+*.md
+.md-08-firestore.code-workspace
+MD-08-FIRESTORE.code-workspace
+.DS_Store
+coverage
+dist
+build
+.sql.bak

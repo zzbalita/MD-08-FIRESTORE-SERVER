@@ -19,6 +19,7 @@ const {
   sendAdminChatMessage,
   getUserAdminChatHistory
 } = require('../controllers/chat.controller');
+const { chatMessageLimiter } = require('../middlewares/rateLimit');
 
 // All chat routes require authentication
 router.use(authMiddleware);
@@ -27,17 +28,17 @@ router.use(authMiddleware);
 router.get('/sessions', getChatSessions);
 router.post('/sessions', createChatSession);
 router.get('/sessions/:sessionId', getChatHistory);
-router.post('/sessions/:sessionId/messages', sendMessage);
+router.post('/sessions/:sessionId/messages', chatMessageLimiter, sendMessage);
 router.patch('/sessions/:sessionId/close', closeChatSession);
 
 // Suggestion handling route
-router.post('/suggestion', handleSuggestionClick);
+router.post('/suggestion', chatMessageLimiter, handleSuggestionClick);
 
 // User admin chat routes (for users to connect with admin)
 router.post('/user-admin-sessions', createUserAdminChatSession);
 
 // NEW: Admin chat message endpoint for users
-router.post('/admin/sessions/:sessionId/messages', sendAdminChatMessage);
+router.post('/admin/sessions/:sessionId/messages', chatMessageLimiter, sendAdminChatMessage);
 
 // NEW: Get admin chat history for user (all sessions)
 router.get('/admin/history', getUserAdminChatHistory);

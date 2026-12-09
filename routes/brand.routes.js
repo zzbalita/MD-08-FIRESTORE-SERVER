@@ -1,10 +1,11 @@
 const express = require("express");
 const router = express.Router();
 const brandController = require("../controllers/brand.controller");
+const authAdmin = require("../middlewares/authAdmin");
 
 router.get("/", brandController.getAllBrands);
-router.post("/", brandController.createBrand);
-router.put("/:id", brandController.updateBrand);
-router.delete("/:id", brandController.deleteBrand);
+router.post("/", authAdmin, brandController.createBrand);
+router.put("/:id", authAdmin, brandController.updateBrand);
+router.delete("/:id", authAdmin, brandController.deleteBrand);
 
 module.exports = router;

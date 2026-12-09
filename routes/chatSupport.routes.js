@@ -3,6 +3,7 @@ const router = express.Router();
 const authMiddleware = require('../middlewares/authMiddleware');
 const authAdminOrStaff = require('../middlewares/authAdminOrStaff');
 const ChatSupportController = require('../controllers/chatSupport.controller');
+const { chatMessageLimiter } = require('../middlewares/rateLimit');
 
 // All routes require authentication
 router.use(authMiddleware);
@@ -36,7 +37,7 @@ router.get('/rooms/:roomId/history', ChatSupportController.getChatHistory);
  * POST /api/chat-support/rooms/:roomId/messages
  * Body: { message: string }
  */
-router.post('/rooms/:roomId/messages', ChatSupportController.sendMessage);
+router.post('/rooms/:roomId/messages', chatMessageLimiter, ChatSupportController.sendMessage);
 
 /**
  * Close a chat room
@@ -66,7 +67,7 @@ router.get('/online-admins', ChatSupportController.getOnlineAdmins);
  * Get user's online status
  * GET /api/chat-support/status/:userId
  */
-router.get('/status/:userId', ChatSupportController.getUserStatus);
+router.get('/status/:userId', authAdminOrStaff, ChatSupportController.getUserStatus);
 
 // ========================================
 // ADMIN ROUTES
@@ -94,33 +95,39 @@ router.get('/admin/rooms/:roomId/history', authAdminOrStaff, async (req, res) =>
   try {
     const { roomId } = req.params;
     const { limit = 50, before = null } = req.query;
-    const ChatSupport = require('../models/ChatSupport');
-    
-    const messages = await ChatSupport.getChatHistory(roomId, parseInt(limit), before);
-    
+    const ChatSupportService = require('../services/chatSupportService');
+
+    const messages = await ChatSupportService.getChatHistoryMessages(
+      roomId,
+      parseInt(limit),
+      before
+    );
+
     res.json({
       success: true,
       data: {
         room_id: roomId,
-        messages: messages.map(m => ({
-          id: m._id,
+        messages: messages.map((m) => ({
+          id: m.id || m._id,
           message: m.message,
-          sender_id: m.sender_id?._id || m.sender_id,
-          sender_name: m.sender_id?.full_name || (m.sender_type === 'bot' ? 'Trợ lý ảo FireStore' : 'Unknown'),
+          sender_id: m.sender_id,
+          sender_name:
+            m.sender_name ||
+            (m.sender_type === 'bot' ? 'Trợ lý ảo FireStore' : 'Unknown'),
           sender_type: m.sender_type,
           message_type: m.message_type,
           is_from_user: m.sender_type === 'user',
-          timestamp: m.created_at,
-          is_read: m.is_read
+          timestamp: m.timestamp || m.created_at,
+          is_read: m.is_read,
         })),
-        has_more: messages.length === parseInt(limit)
-      }
+        has_more: messages.length === parseInt(limit),
+      },
     });
   } catch (error) {
     console.error('Error getting admin chat history:', error);
     res.status(500).json({
       success: false,
-      message: error.message
+      message: error.message,
     });
   }
 });

@@ -1,0 +1,17 @@
+{
+  "folders": [
+    {
+      "name": "SERVER",
+      "path": "MD-08-FIRESTORE-SERVER"
+    },
+    {
+      "name": "ADMIN",
+      "path": "MD-08-FIRESTORE-ADMIN"
+    },
+    {
+      "name": "STORE",
+      "path": "MD-08-FIRESTORE-STORE"
+    }
+  ],
+  "settings": {}
+}

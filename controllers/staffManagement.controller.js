@@ -1,23 +1,25 @@
-const Staff = require("../models/Staff");
+const { prisma } = require("../config/prisma");
+const { serializeStaff, isUuid } = require("../utils/serialize");
 
-// Lấy danh sách nhân viên từ Staff collection
+// Lấy danh sách nhân viên từ Staff
 exports.listStaff = async (req, res) => {
   console.log("=== listStaff called ===");
   try {
     const { status } = req.query;
-    const query = {};
+    const where = {};
 
     if (status) {
-      query.status = status;
+      where.status = status;
     }
 
-    console.log("Query:", query);
-    const staff = await Staff.find(query)
-      .select("-password -__v")
-      .sort({ createdAt: -1 });
+    console.log("Query:", where);
+    const staff = await prisma.staff.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+    });
 
     console.log("Found staff count:", staff.length);
-    return res.json({ staff });
+    return res.json({ staff: staff.map(serializeStaff) });
   } catch (error) {
     console.error("listStaff error:", error);
     return res.status(500).json({ message: "Lỗi khi lấy danh sách nhân viên" });
@@ -28,13 +30,19 @@ exports.listStaff = async (req, res) => {
 exports.getStaffById = async (req, res) => {
   console.log("=== getStaffById called ===", req.params.id);
   try {
-    const staff = await Staff.findById(req.params.id).select("-password -__v");
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ message: "ID không hợp lệ" });
+    }
+
+    const staff = await prisma.staff.findUnique({
+      where: { id: req.params.id },
+    });
 
     if (!staff) {
       return res.status(404).json({ message: "Không tìm thấy nhân viên" });
     }
 
-    return res.json({ staff });
+    return res.json({ staff: serializeStaff(staff) });
   } catch (error) {
     console.error("getStaffById error:", error);
     return res.status(500).json({ message: "Lỗi khi lấy thông tin nhân viên" });
@@ -51,17 +59,23 @@ exports.updateStaffStatus = async (req, res) => {
       return res.status(400).json({ message: "Trạng thái không hợp lệ" });
     }
 
-    const staff = await Staff.findByIdAndUpdate(
-      req.params.id,
-      { status },
-      { new: true }
-    ).select("-password -__v");
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ message: "ID không hợp lệ" });
+    }
+
+    const staff = await prisma.staff.update({
+      where: { id: req.params.id },
+      data: { status },
+    }).catch((err) => {
+      if (err.code === "P2025") return null;
+      throw err;
+    });
 
     if (!staff) {
       return res.status(404).json({ message: "Không tìm thấy nhân viên" });
     }
 
-    return res.json({ message: "Cập nhật trạng thái thành công", staff });
+    return res.json({ message: "Cập nhật trạng thái thành công", staff: serializeStaff(staff) });
   } catch (error) {
     console.error("updateStaffStatus error:", error);
     return res.status(500).json({ message: "Lỗi khi cập nhật trạng thái" });
@@ -72,7 +86,16 @@ exports.updateStaffStatus = async (req, res) => {
 exports.deleteStaff = async (req, res) => {
   console.log("=== deleteStaff called ===", req.params.id);
   try {
-    const deleted = await Staff.findByIdAndDelete(req.params.id);
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ message: "ID không hợp lệ" });
+    }
+
+    const deleted = await prisma.staff.delete({
+      where: { id: req.params.id },
+    }).catch((err) => {
+      if (err.code === "P2025") return null;
+      throw err;
+    });
 
     if (!deleted) {
       return res.status(404).json({ message: "Không tìm thấy nhân viên" });
@@ -84,4 +107,3 @@ exports.deleteStaff = async (req, res) => {
     return res.status(500).json({ message: "Lỗi khi xóa tài khoản nhân viên" });
   }
 };
-

@@ -1,8 +1,10 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
-const Product = require('../models/Product');
-const Category = require('../models/Category');
-const Origin = require('../models/Origin');
-const Order = require('../models/Order');
+const { prisma } = require('../config/prisma');
+const {
+  isUuid,
+  serializeProduct,
+  serializeOrder,
+} = require('../utils/serialize');
 
 /**
  * Gemini Service - Handles AI-powered bot responses with feature detection
@@ -276,84 +278,119 @@ Trả lời CHỈ bằng JSON, không có text khác:`;
     const lowerMessage = userMessage.toLowerCase();
 
     try {
-      // Fetch products if needed
       if (features.products) {
-        let productQuery = { 
+        const where = {
           isDeleted: false,
-          status: 'Đang bán'
+          status: 'on_sale',
         };
-        
-        // Try to extract product name or category from message for more targeted search
-        // Look for common product keywords
+
         const productKeywords = ['áo', 'quần', 'giày', 'dép', 'túi', 'ví', 'mũ', 'kính'];
-        const foundKeyword = productKeywords.find(kw => lowerMessage.includes(kw));
-        
+        const foundKeyword = productKeywords.find((kw) => lowerMessage.includes(kw));
         if (foundKeyword) {
-          // Search for products containing the keyword in name
-          productQuery.name = { $regex: foundKeyword, $options: 'i' };
+          where.name = { contains: foundKeyword, mode: 'insensitive' };
         }
-        
-        // Determine sort order based on pricing feature
-        let sortOrder = { sold: -1 }; // Default: sort by popularity
-        
+
+        let orderBy = { sold: 'desc' };
         if (features.pricing) {
-          // If pricing is involved, check for specific pricing queries
-          if (lowerMessage.includes('rẻ') || lowerMessage.includes('cheap') || 
-              lowerMessage.includes('thấp') || lowerMessage.includes('lowest') ||
-              lowerMessage.includes('rẻ nhất') || lowerMessage.includes('cheapest')) {
-            // Sort by price ascending (cheapest first)
-            sortOrder = { price: 1 };
-          } else if (lowerMessage.includes('đắt') || lowerMessage.includes('expensive') ||
-                     lowerMessage.includes('cao') || lowerMessage.includes('highest') ||
-                     lowerMessage.includes('đắt nhất') || lowerMessage.includes('most expensive')) {
-            // Sort by price descending (most expensive first)
-            sortOrder = { price: -1 };
+          if (
+            lowerMessage.includes('rẻ') ||
+            lowerMessage.includes('cheap') ||
+            lowerMessage.includes('thấp') ||
+            lowerMessage.includes('lowest') ||
+            lowerMessage.includes('rẻ nhất') ||
+            lowerMessage.includes('cheapest')
+          ) {
+            orderBy = { price: 'asc' };
+          } else if (
+            lowerMessage.includes('đắt') ||
+            lowerMessage.includes('expensive') ||
+            lowerMessage.includes('cao') ||
+            lowerMessage.includes('highest') ||
+            lowerMessage.includes('đắt nhất') ||
+            lowerMessage.includes('most expensive')
+          ) {
+            orderBy = { price: 'desc' };
           } else {
-            // General pricing query - sort by price ascending
-            sortOrder = { price: 1 };
+            orderBy = { price: 'asc' };
           }
         }
-        
-        const products = await Product.find(productQuery)
-          .select('name price category origin image sold quantity')
-          .sort(sortOrder)
-          .limit(20)
-          .lean();
-        data.products = products;
+
+        const products = await prisma.product.findMany({
+          where,
+          orderBy,
+          take: 20,
+          include: {
+            images: { orderBy: { sortOrder: 'asc' }, take: 1 },
+            category: true,
+            origin: true,
+          },
+        });
+
+        data.products = products.map((p) => {
+          const s = serializeProduct(p);
+          return {
+            _id: s.id,
+            id: s.id,
+            name: s.name,
+            price: s.price,
+            category: s.category,
+            origin: s.origin,
+            image: s.image,
+            sold: s.sold,
+            quantity: s.quantity,
+          };
+        });
       }
 
-      // Fetch categories if needed
       if (features.categories) {
-        const categories = await Category.find({ 
-          status: 'Hiển thị'
-        })
-          .select('name slug')
-          .sort({ name: 1 })
-          .limit(20)
-          .lean();
-        data.categories = categories;
+        const categories = await prisma.category.findMany({
+          where: { status: 'visible' },
+          select: { id: true, name: true, slug: true },
+          orderBy: { name: 'asc' },
+          take: 20,
+        });
+        data.categories = categories.map((c) => ({
+          _id: c.id,
+          id: c.id,
+          name: c.name,
+          slug: c.slug,
+        }));
       }
 
-      // Fetch brands if needed
       if (features.brands) {
-        const origins = await Origin.find()
-          .select('name slug')
-          .sort({ name: 1 })
-          .limit(20)
-          .lean();
-        data.brands = origins;
+        const origins = await prisma.origin.findMany({
+          select: { id: true, name: true, slug: true },
+          orderBy: { name: 'asc' },
+          take: 20,
+        });
+        data.brands = origins.map((o) => ({
+          _id: o.id,
+          id: o.id,
+          name: o.name,
+          slug: o.slug,
+        }));
       }
 
-      // Fetch user orders if needed
-      if (features.orders && userId) {
-        const orders = await Order.find({ user_id: userId })
-          .select('_id status total_amount items createdAt payment_method')
-          .sort({ createdAt: -1 })
-          .limit(10)
-          .lean();
-        data.orders = orders;
+      if (features.orders && userId && isUuid(String(userId))) {
+        const orders = await prisma.order.findMany({
+          where: { userId: String(userId) },
+          include: { items: true },
+          orderBy: { createdAt: 'desc' },
+          take: 10,
+        });
+        data.orders = orders.map((o) => {
+          const s = serializeOrder(o);
+          return {
+            _id: s.id,
+            id: s.id,
+            status: s.status,
+            total_amount: s.total_amount,
+            items: s.items,
+            createdAt: s.createdAt,
+            payment_method: s.payment_method,
+          };
+        });
       }
-
     } catch (error) {
       console.error('❌ Error fetching feature data:', error.message);
     }

@@ -1,51 +1,71 @@
-const Category = require("../models/Category");
 const slugify = require("slugify");
+const { prisma } = require("../config/prisma");
+const {
+  serializeLookup,
+  toVisibility,
+  isUuid,
+} = require("../utils/serialize");
 
-// Lấy danh sách danh mục
 exports.getAllCategories = async (req, res) => {
   try {
-    const categories = await Category.find().sort({ createdAt: -1 });
-    res.json(categories);
+    const categories = await prisma.category.findMany({
+      orderBy: { createdAt: "desc" },
+    });
+    res.json(categories.map(serializeLookup));
   } catch (err) {
     res.status(500).json({ message: "Lỗi server" });
   }
 };
 
-// Tạo danh mục mới
 exports.createCategory = async (req, res) => {
   try {
     const { name } = req.body;
-    const slug = slugify(name, { lower: true, locale: "vi" });
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ message: "Không thể tạo danh mục" });
+    }
 
-    const category = new Category({ name, slug });
-    await category.save();
-    res.status(201).json(category);
+    const slug = slugify(name, { lower: true, locale: "vi" });
+    const category = await prisma.category.create({
+      data: { name: String(name).trim(), slug },
+    });
+    res.status(201).json(serializeLookup(category));
   } catch (err) {
     res.status(400).json({ message: "Không thể tạo danh mục" });
   }
 };
 
-// Cập nhật danh mục
 exports.updateCategory = async (req, res) => {
   try {
     const { name, status } = req.body;
-    const slug = slugify(name, { lower: true, locale: "vi" });
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ message: "Không thể cập nhật danh mục" });
+    }
 
-    const updated = await Category.findByIdAndUpdate(
-      req.params.id,
-      { name, slug, status },
-      { new: true }
-    );
-    res.json(updated);
+    const data = {};
+    if (name !== undefined) {
+      data.name = String(name).trim();
+      data.slug = slugify(name, { lower: true, locale: "vi" });
+    }
+    if (status !== undefined) {
+      data.status = toVisibility(status);
+    }
+
+    const updated = await prisma.category.update({
+      where: { id: req.params.id },
+      data,
+    });
+    res.json(serializeLookup(updated));
   } catch (err) {
     res.status(400).json({ message: "Không thể cập nhật danh mục" });
   }
 };
 
-// Xoá danh mục
 exports.deleteCategory = async (req, res) => {
   try {
-    await Category.findByIdAndDelete(req.params.id);
+    if (!isUuid(req.params.id)) {
+      return res.status(400).json({ message: "Không thể xoá danh mục" });
+    }
+    await prisma.category.delete({ where: { id: req.params.id } });
     res.json({ message: "Đã xoá danh mục" });
   } catch (err) {
     res.status(400).json({ message: "Không thể xoá danh mục" });

@@ -1,0 +1,9 @@
+---
+description: Read and maintain STATE.md (workflow status for this package)
+alwaysApply: true
+---
+
+- Before working in this package, read `STATE.md` at its root. It lists every workflow, its status, key files, and open issues.
+- After changing a workflow (behavior, endpoints, env, deploy, status), update that workflow's section, the "Open issues" list, the "Last updated" date, and add one line to "Change log".
+- If the change affects how another package calls this one, update that package's `STATE.md` too (`MD-08-FIRESTORE-SERVER`, `MD-08-FIRESTORE-ADMIN`, `MD-08-FIRESTORE-STORE`).
+- Never put secrets (keys, passwords, connection strings) in `STATE.md`.

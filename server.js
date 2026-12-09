@@ -1,13 +1,13 @@
 const http = require("http");
+const jwt = require("jsonwebtoken");
 const { isAllowedOrigin } = require("./config/corsOrigins");
 const { Server } = require("socket.io");
 const app = require("./app");
 
-// Import services for socket handling
 const ChatSupportService = require('./services/chatSupportService');
-const UserStatus = require('./models/UserStatus');
-const ChatRoom = require('./models/ChatRoom');
-const { startOfflineChecker, checkOfflineUsers } = require('./middlewares/userActivity');
+const { prisma } = require('./config/prisma');
+const { isRegisteredUserId } = require('./utils/serialize');
+const { startOfflineChecker } = require('./middlewares/userActivity');
 
 // 1. Tắt cache cho toàn bộ response (fix lỗi 304 thường gặp ở trình duyệt)
 app.use((req, res, next) => {
@@ -40,9 +40,33 @@ const io = new Server(server, {
 // 🟢 Quản lý người dùng đang kết nối: userId -> Set(socketIds)
 const connectedUsers = new Map();
 
-// Gắn io và connectedUsers vào app để có thể dùng ở các file Controller/Route khác
 app.set("io", io);
 app.set("connectedUsers", connectedUsers);
+
+// Every socket must present a valid JWT (handshake auth.token or Authorization header).
+// Identity used by the handlers below comes from the token, never from event payloads.
+io.use((socket, next) => {
+  const raw =
+    socket.handshake.auth?.token ||
+    String(socket.handshake.headers?.authorization || "").replace(/^Bearer\s+/i, "");
+  if (!raw) return next(new Error("unauthorized"));
+  try {
+    const decoded = jwt.verify(raw, process.env.JWT_SECRET);
+    if (decoded.scope === "guest") return next(new Error("unauthorized"));
+    socket.data.authId = String(decoded.userId);
+    socket.data.isStaff = decoded.role === "admin" || decoded.role === "staff";
+    next();
+  } catch {
+    next(new Error("unauthorized"));
+  }
+});
+
+const sessionSuffix = (sessionId) => String(sessionId || "").split("_").pop();
+
+function ownsRoom(socket, room) {
+  const id = socket.data.authId;
+  return socket.data.isStaff || room.userRef === id || room.userId === id;
+}
 
 // 3. Xử lý các sự kiện Socket.io
 io.on("connection", (socket) => {
@@ -51,38 +75,28 @@ io.on("connection", (socket) => {
   // ========================================
   // USER REGISTRATION & STATUS
   // ========================================
-  
-  // Helper function to check if a string is a valid MongoDB ObjectId
-  const isValidObjectId = (id) => {
-    if (!id) return false;
-    const mongoose = require('mongoose');
-    return mongoose.Types.ObjectId.isValid(id) && 
-           (String(new mongoose.Types.ObjectId(id)) === String(id));
-  };
 
   // Đăng ký User khi vừa kết nối
-  socket.on("register", async (userId) => {
-    if (!userId) return;
-    
+  socket.on("register", async () => {
+    const userId = socket.data.authId;
+
     try {
-      // Update connectedUsers map
       if (!connectedUsers.has(userId)) {
         connectedUsers.set(userId, new Set());
       }
       connectedUsers.get(userId).add(socket.id);
       socket.data.userId = userId;
-      socket.data.isGuest = !isValidObjectId(userId);
+      socket.data.isGuest = !isRegisteredUserId(userId);
       socket.join(userId);
-      
-      // Only update user status in database for registered users (valid ObjectId)
-      if (isValidObjectId(userId)) {
-        const userStatus = await UserStatus.findOrCreateStatus(userId, 'user');
-        await userStatus.addSocketId(socket.id);
+
+      // Only update user status in database for registered users (UUID)
+      if (isRegisteredUserId(userId)) {
+        const userStatus = await ChatSupportService.findOrCreateStatus(userId, 'user');
+        await ChatSupportService.addSocketId(userStatus, socket.id);
       }
-      
+
       console.log(`👤 Registered user ${userId} with socket ${socket.id}${socket.data.isGuest ? ' (guest)' : ''}`);
-      
-      // Notify others that user is online
+
       socket.broadcast.emit('userOnline', {
         userId: userId,
         timestamp: new Date()
@@ -93,20 +107,19 @@ io.on("connection", (socket) => {
   });
 
   // Admin registration
-  socket.on("adminConnect", async (data) => {
+  socket.on("adminConnect", async () => {
+    if (!socket.data.isStaff) return;
     try {
-      const { adminId } = data;
+      const adminId = socket.data.authId;
       console.log(`👨‍💼 Admin ${adminId} connected`);
-      
+
       socket.data.userId = adminId;
       socket.data.userType = 'admin';
       socket.join('admin_room');
-      
-      // Update admin status
-      const adminStatus = await UserStatus.findOrCreateStatus(adminId, 'admin');
-      await adminStatus.addSocketId(socket.id);
-      
-      // Notify about admin online
+
+      const adminStatus = await ChatSupportService.findOrCreateStatus(adminId, 'admin');
+      await ChatSupportService.addSocketId(adminStatus, socket.id);
+
       io.emit('adminOnline', {
         adminId: adminId,
         timestamp: new Date()
@@ -116,8 +129,8 @@ io.on("connection", (socket) => {
     }
   });
 
-  // Tham gia phòng cá nhân để nhận thông báo chat
   socket.on("joinUser", (userId) => {
+    if (String(userId) !== socket.data.authId && !socket.data.isStaff) return;
     socket.join(`user_${userId}`);
     console.log(`👤 User ${userId} joined room user_${userId}`);
   });
@@ -126,81 +139,74 @@ io.on("connection", (socket) => {
   // CHAT SUPPORT SOCKET EVENTS
   // ========================================
 
-  // Join a chat support room
-  socket.on("joinChatSupportRoom", async (data) => {
+  socket.on("joinChatSupportRoom", async (data = {}) => {
     try {
-      const { roomId, userId, userType = 'User' } = data;
-      const isGuestUser = !isValidObjectId(userId);
+      const { roomId } = data;
+      const userId = socket.data.authId;
+      const userType = socket.data.isStaff ? 'Admin' : 'User';
+      const isGuestUser = !isRegisteredUserId(userId);
       const actualUserType = isGuestUser ? 'Guest' : userType;
-      
-      // Find or verify the room exists
-      const room = await ChatRoom.findOne({ room_id: roomId });
-      if (!room) {
+
+      const room = await ChatSupportService.findRoomByRoomId(String(roomId || ""));
+      if (!room || !ownsRoom(socket, room)) {
         socket.emit('error', { message: 'Chat room not found' });
         return;
       }
-      
-      // Join the socket room
-      socket.join(room.socket_room);
-      
-      // Add participant to room (works with both ObjectId and string userIds now)
-      await room.addParticipant(userId, actualUserType, socket.id);
-      
-      // Only update UserStatus in database for registered users (valid ObjectId)
+
+      socket.join(room.socketRoom);
+
+      await ChatSupportService.addParticipant(room, userId, actualUserType, socket.id);
+
       if (!isGuestUser) {
-        const userStatus = await UserStatus.findOrCreateStatus(userId, userType.toLowerCase());
-        await userStatus.joinRoom(room.socket_room);
+        const userStatus = await ChatSupportService.findOrCreateStatus(userId, userType.toLowerCase());
+        await ChatSupportService.joinRoomStatus(userStatus, room.socketRoom);
       }
-      
-      console.log(`💬 ${actualUserType} ${userId} joined chat room: ${room.socket_room}`);
-      
-      // Notify room about new participant
-      socket.to(room.socket_room).emit('userJoinedRoom', {
+
+      console.log(`💬 ${actualUserType} ${userId} joined chat room: ${room.socketRoom}`);
+
+      socket.to(room.socketRoom).emit('userJoinedRoom', {
         userId: userId,
         userType: actualUserType,
         roomId: roomId,
         timestamp: new Date()
       });
-      
-      // Send confirmation to the user
+
       socket.emit('joinedRoom', {
         roomId: roomId,
-        socketRoom: room.socket_room,
+        socketRoom: room.socketRoom,
         success: true
       });
     } catch (error) {
       console.error('Error joining chat support room:', error.message);
-      socket.emit('error', { message: error.message });
+      socket.emit('error', { message: 'Could not join chat room' });
     }
   });
 
-  // Leave a chat support room
-  socket.on("leaveChatSupportRoom", async (data) => {
+  socket.on("leaveChatSupportRoom", async (data = {}) => {
     try {
-      const { roomId, userId } = data;
-      const isGuestUser = !isValidObjectId(userId);
-      
-      const room = await ChatRoom.findOne({ room_id: roomId });
+      const { roomId } = data;
+      const userId = socket.data.authId;
+      const isGuestUser = !isRegisteredUserId(userId);
+
+      const room = await ChatSupportService.findRoomByRoomId(String(roomId || ""));
       if (!room) return;
-      
-      // Leave the socket room
-      socket.leave(room.socket_room);
-      
-      // Remove participant
-      await room.removeParticipant(userId, socket.id);
-      
-      // Only update UserStatus for registered users
+
+      socket.leave(room.socketRoom);
+
+      await ChatSupportService.removeParticipant(room, userId, socket.id);
+
       if (!isGuestUser) {
-        const userStatus = await UserStatus.findOne({ user_id: userId });
+        const userStatus = await prisma.userStatus.findUnique({
+          where: { userRef: String(userId) },
+        });
         if (userStatus) {
-          await userStatus.leaveRoom(room.socket_room);
+          await ChatSupportService.leaveRoomStatus(userStatus, room.socketRoom);
         }
       }
-      
-      console.log(`💬 User ${userId} left chat room: ${room.socket_room}`);
-      
-      // Notify room
-      socket.to(room.socket_room).emit('userLeftRoom', {
+
+      console.log(`💬 User ${userId} left chat room: ${room.socketRoom}`);
+
+      socket.to(room.socketRoom).emit('userLeftRoom', {
         userId: userId,
         roomId: roomId,
         reason: 'left',
@@ -211,14 +217,14 @@ io.on("connection", (socket) => {
     }
   });
 
-  // Handle typing indicator
-  socket.on("typing", async (data) => {
-    const { roomId, userId, isTyping = true } = data;
-    
+  socket.on("typing", async (data = {}) => {
+    const { roomId, isTyping = true } = data;
+    const userId = socket.data.authId;
+
     try {
-      const room = await ChatRoom.findOne({ room_id: roomId });
-      if (room) {
-        socket.to(room.socket_room).emit("userTyping", {
+      const room = await ChatSupportService.findRoomByRoomId(String(roomId || ""));
+      if (room && socket.rooms.has(room.socketRoom)) {
+        socket.to(room.socketRoom).emit("userTyping", {
           roomId: roomId,
           userId: userId,
           isTyping: isTyping
@@ -229,13 +235,14 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("stopTyping", async (data) => {
-    const { roomId, userId } = data;
-    
+  socket.on("stopTyping", async (data = {}) => {
+    const { roomId } = data;
+    const userId = socket.data.authId;
+
     try {
-      const room = await ChatRoom.findOne({ room_id: roomId });
-      if (room) {
-        socket.to(room.socket_room).emit("userTyping", {
+      const room = await ChatSupportService.findRoomByRoomId(String(roomId || ""));
+      if (room && socket.rooms.has(room.socketRoom)) {
+        socket.to(room.socketRoom).emit("userTyping", {
           roomId: roomId,
           userId: userId,
           isTyping: false
@@ -250,45 +257,45 @@ io.on("connection", (socket) => {
   // LEGACY CHAT EVENTS (For backward compatibility)
   // ========================================
 
-  // Tham gia phiên chat (Phân biệt giữa Admin và Bot)
-  socket.on("joinChatSession", (data) => {
+  socket.on("joinChatSession", (data = {}) => {
     const { sessionId, chatType = 'bot' } = data;
+    if (!socket.data.isStaff && !String(sessionId || "").includes(socket.data.authId)) return;
     const prefix = chatType === 'admin' ? 'admin_' : 'bot_';
-    const roomName = `${prefix}${sessionId.split('_').pop()}`;
-    
+    const roomName = `${prefix}${sessionSuffix(sessionId)}`;
+
     socket.join(roomName);
     console.log(`💬 Socket ${socket.id} joined ${chatType} session room: ${roomName}`);
   });
 
-  socket.on("leaveChatSession", (data) => {
+  socket.on("leaveChatSession", (data = {}) => {
     const { sessionId, chatType = 'bot' } = data;
     const prefix = chatType === 'admin' ? 'admin_' : 'bot_';
-    const roomName = `${prefix}${sessionId.split('_').pop()}`;
-    
+    const roomName = `${prefix}${sessionSuffix(sessionId)}`;
+
     socket.leave(roomName);
     console.log(`💬 Socket ${socket.id} left room: ${roomName}`);
   });
 
-  // --- LOGIC CHO ADMIN CHAT ---
-  socket.on("joinAdminChat", (data) => {
-    const roomName = `admin_${data.sessionId.split('_').pop()}`;
+  socket.on("joinAdminChat", (data = {}) => {
+    if (!socket.data.isStaff) return;
+    const roomName = `admin_${sessionSuffix(data.sessionId)}`;
     socket.join(roomName);
     console.log(`👨‍💼 Admin joined room: ${roomName}`);
   });
 
-  socket.on("newUserMessage", (data) => {
-    const roomName = `admin_${data.sessionId.split('_').pop()}`;
-    // Gửi cho Admin
+  socket.on("newUserMessage", (data = {}) => {
+    if (String(data.userId) !== socket.data.authId) return;
+    const roomName = `admin_${sessionSuffix(data.sessionId)}`;
     socket.to(roomName).emit("newUserMessage", data);
-    // Gửi xác nhận cho User
     socket.to(`user_${data.userId}`).emit("messageSent", {
       sessionId: data.sessionId,
       messageId: data.messageId || Date.now().toString()
     });
   });
 
-  socket.on("adminResponse", (data) => {
-    const roomName = `admin_${data.sessionId.split('_').pop()}`;
+  socket.on("adminResponse", (data = {}) => {
+    if (!socket.data.isStaff) return;
+    const roomName = `admin_${sessionSuffix(data.sessionId)}`;
     const payload = {
       sessionId: data.sessionId,
       message: {
@@ -296,17 +303,16 @@ io.on("connection", (socket) => {
         text: data.text,
         is_user: false,
         timestamp: data.timestamp,
-        admin_id: data.adminId
+        admin_id: socket.data.authId
       }
     };
-    // Gửi cho User và cập nhật giao diện Admin
     socket.to(`user_${data.userId}`).emit("newAdminMessage", payload);
     socket.to(roomName).emit("newAdminMessage", payload);
   });
 
-  // --- LOGIC CHO BOT CHAT ---
-  socket.on("newBotMessage", (data) => {
-    const botRoomName = `bot_${data.sessionId.split('_').pop()}`;
+  socket.on("newBotMessage", (data = {}) => {
+    if (!socket.data.isStaff) return;
+    const botRoomName = `bot_${sessionSuffix(data.sessionId)}`;
     const payload = {
       sessionId: data.sessionId,
       message: {
@@ -320,7 +326,7 @@ io.on("connection", (socket) => {
       }
     };
     socket.to(botRoomName).emit("newMessage", payload);
-    socket.to(`user_${data.userId}`).emit("newMessage", payload); // Fallback
+    socket.to(`user_${data.userId}`).emit("newMessage", payload);
   });
 
   // ========================================
@@ -330,12 +336,11 @@ io.on("connection", (socket) => {
   socket.on("disconnect", async () => {
     const userId = socket.data?.userId;
     const userType = socket.data?.userType || 'user';
-    const isGuestUser = socket.data?.isGuest || !isValidObjectId(userId);
-    
+    const isGuestUser = socket.data?.isGuest || !isRegisteredUserId(userId);
+
     console.log("🔴 Socket disconnected:", socket.id);
-    
+
     if (userId) {
-      // Update connectedUsers map
       if (connectedUsers.has(userId)) {
         const sockets = connectedUsers.get(userId);
         sockets.delete(socket.id);
@@ -343,23 +348,21 @@ io.on("connection", (socket) => {
           connectedUsers.delete(userId);
         }
       }
-      
+
       try {
-        // Only update UserStatus for registered users (not guests)
         if (!isGuestUser) {
-          const userStatus = await UserStatus.findOne({ user_id: userId });
+          const userStatus = await prisma.userStatus.findUnique({
+            where: { userRef: String(userId) },
+          });
           if (userStatus) {
-            await userStatus.removeSocketId(socket.id);
-            
-            // If no more sockets, user is potentially offline
-            // The offline checker will handle this after 2 minutes
-            if (userStatus.socket_ids.length === 0) {
+            const updated = await ChatSupportService.removeSocketId(userStatus, socket.id);
+
+            if ((updated.socketIds || []).length === 0) {
               console.log(`⏳ User ${userId} has no active sockets, will be marked offline in 2 minutes if inactive`);
             }
           }
         }
-        
-        // Notify about potential offline
+
         socket.broadcast.emit('userDisconnected', {
           userId: userId,
           userType: userType,
@@ -376,39 +379,31 @@ io.on("connection", (socket) => {
 // OFFLINE CHECKER INTERVAL
 // ========================================
 
-// Start the offline checker that runs every 30 seconds
-// This will mark users offline after 2 minutes of inactivity
-// and close their chat room sockets
 const offlineCheckerInterval = startOfflineChecker(io, 30000);
 
-// Custom offline handler that also closes chat rooms
 const handleOfflineUsersWithRoomClosure = async () => {
   try {
-    const usersToMarkOffline = await UserStatus.getUsersToMarkOffline();
-    
+    const usersToMarkOffline = await ChatSupportService.getUsersToMarkOffline();
+
     for (const userStatus of usersToMarkOffline) {
-      const userId = userStatus.user_id?._id || userStatus.user_id;
-      
-      // Handle user going offline (closes chat rooms)
+      const userId = userStatus.userId || userStatus.adminId || userStatus.userRef;
+
       await ChatSupportService.handleUserOffline(userId, io);
-      
+
       console.log(`📴 User ${userId} marked offline, chat rooms closed`);
     }
-    
-    // Mark users offline in database
-    await UserStatus.checkAndSetOfflineUsers();
+
+    await ChatSupportService.checkAndSetOfflineUsers();
   } catch (error) {
     console.error('Error in offline handler:', error.message);
   }
 };
 
-// Run the custom handler every 30 seconds
 setInterval(handleOfflineUsersWithRoomClosure, 30000);
 
-// Clean up inactive rooms periodically (every 5 minutes)
 setInterval(async () => {
   try {
-    const result = await ChatRoom.closeInactiveRooms(30); // Close rooms inactive for 30+ minutes
+    const result = await ChatSupportService.closeInactiveRooms(30);
     if (result.modifiedCount > 0) {
       console.log(`🧹 Closed ${result.modifiedCount} inactive chat rooms`);
     }
@@ -432,7 +427,6 @@ server.listen(PORT, HOST, () => {
   console.log(`⏱️ Offline checker active (2 minute timeout)`);
 });
 
-// Graceful shutdown
 process.on('SIGTERM', () => {
   console.log('SIGTERM received, closing server...');
   clearInterval(offlineCheckerInterval);

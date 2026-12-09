@@ -1,11 +1,6 @@
-const mongoose = require('mongoose');
-const Order = require('../models/Order');
-const User = require('../models/User');
-const Product = require('../models/Product');
-const Notification = require("../models/Notification");
-const Cart = require('../models/Cart');
-const vnpayService = require('../services/vnpay.service');
-// Import hàm gửi socket đã viết ở notification.controller
+const { randomUUID } = require("crypto");
+const { prisma } = require("../config/prisma");
+const vnpayService = require("../services/vnpay.service");
 const { createAndSendNotification } = require("./notification.controller");
 const {
   ORDER_STATUSES,
@@ -13,336 +8,417 @@ const {
   isValidOrderStatus,
   canTransition,
 } = require("../config/orderStatuses");
+const {
+  serializeOrder,
+  isUuid,
+  numberish,
+  pickProductId,
+} = require("../utils/serialize");
+const { priceOrderItems, PricingError } = require("../utils/orderPricing");
+
+const ORDER_INCLUDE = {
+  items: {
+    include: {
+      product: {
+        select: { id: true, name: true, image: true, price: true },
+      },
+    },
+  },
+  user: true,
+};
+
+function enrichOrderItems(serialized, order) {
+  const items = (serialized.items || []).map((item, i) => {
+    const prod = order.items?.[i]?.product;
+    return {
+      ...item,
+      productName: prod ? prod.name : item.name || "Sản phẩm đã xóa",
+      imageUrl: prod?.image || item.image || "",
+      unitPrice: item.price || numberish(prod?.price) || 0,
+    };
+  });
+  return { ...serialized, items };
+}
+
+async function clearUserCart(tx, userId) {
+  const cart = await tx.cart.findUnique({ where: { userId } });
+  if (cart) {
+    await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+  }
+}
+
+/** Accept Mongo-era snake_case and camelCase address payloads */
+function normalizeShippingAddress(address) {
+  if (!address || typeof address !== "object") return null;
+  const street =
+    address.street ||
+    address.address ||
+    address.full_address ||
+    address.fullAddress ||
+    null;
+  return {
+    fullName: address.fullName || address.full_name || null,
+    phone: address.phone || address.phone_number || address.phoneNumber || null,
+    province: address.province || "",
+    district: address.district || "",
+    ward: address.ward || "",
+    street,
+  };
+}
+
+async function decrementStockForOrder(tx, orderItems) {
+  for (const item of orderItems) {
+    if (!item.productId || !item.packageName) continue;
+
+    const variation = await tx.productVariation.findUnique({
+      where: {
+        productId_packageName: {
+          productId: item.productId,
+          packageName: item.packageName,
+        },
+      },
+    });
+
+    if (!variation || variation.quantity < item.quantity) {
+      const product = item.productId
+        ? await tx.product.findUnique({ where: { id: item.productId } })
+        : null;
+      const err = new Error(
+        `Sản phẩm ${product?.name || item.name || ""} không đủ tồn kho để xác nhận!`
+      );
+      err.status = 400;
+      throw err;
+    }
+
+    await tx.productVariation.update({
+      where: { id: variation.id },
+      data: { quantity: { decrement: item.quantity } },
+    });
+
+    const remaining = await tx.productVariation.aggregate({
+      where: { productId: item.productId },
+      _sum: { quantity: true },
+    });
+    const totalQty = remaining._sum.quantity || 0;
+
+    const product = await tx.product.findUnique({
+      where: { id: item.productId },
+    });
+    if (!product) continue;
+
+    const status =
+      product.status === "discontinued"
+        ? "discontinued"
+        : totalQty <= 0
+          ? "out_of_stock"
+          : "on_sale";
+
+    await tx.product.update({
+      where: { id: item.productId },
+      data: {
+        quantity: totalQty,
+        sold: { increment: item.quantity },
+        status,
+      },
+    });
+  }
+}
 
 // ==========================================
 // 1. TẠO ĐƠN HÀNG THANH TOÁN TIỀN MẶT (COD)
 // ==========================================
 exports.createCashOrder = async (req, res) => {
-    try {
-        console.log('--- BẮT ĐẦU TẠO ĐƠN HÀNG COD ---');
-        console.log('Dữ liệu Body:', JSON.stringify(req.body, null, 2));
+  try {
+    const {
+      items,
+      shippingAddress,
+      address: addressBody,
+    } = req.body;
+    const address = shippingAddress || addressBody;
 
-        const {
-            items,
-            shippingAddress: address, 
-            shipping_fee,
-            paymentMethod: payment_method = 'cash', 
-            total_amount
-        } = req.body;
-
-        const user_id = req.user?.userId;
-        if (!user_id) {
-            return res.status(401).json({ message: 'Người dùng chưa được xác thực.' });
-        }
-
-        // Validate danh sách sản phẩm
-        if (!items || !Array.isArray(items) || items.length === 0) {
-            return res.status(400).json({ message: 'Danh sách sản phẩm không hợp lệ.' });
-        }
-
-        // Kiểm tra từng sản phẩm và tồn kho
-        for (const item of items) {
-            const product_id = item.product_id?.["_id"] || item.product_id; 
-            const { package: packageName, quantity, price } = item;
-            
-            if (!product_id || !packageName || !quantity || !price) {
-                console.error('LỖI DỮ LIỆU SẢN PHẨM:', item);
-                return res.status(400).json({
-                    message: 'Mỗi sản phẩm phải có đủ: product_id, package, quantity, price.',
-                    item_error: item
-                });
-            }
-
-            const product = await Product.findById(product_id);
-            if (!product) {
-                return res.status(404).json({ message: `Không tìm thấy sản phẩm ID: ${product_id}` });
-            }
-
-            const variant = product.variations.find((v) => v.package === packageName);
-
-            if (!variant || variant.quantity < quantity) {
-                return res.status(400).json({
-                    message: `Sản phẩm ${product.name} (${packageName}) không đủ hàng. Còn: ${variant?.quantity || 0}`
-                });
-            }
-        }
-
-        // Validate địa chỉ
-        if (!address || !address.fullName || !address.phone || !address.province || 
-            !address.district || !address.ward || !address.street) {
-            return res.status(400).json({ message: 'Địa chỉ giao hàng không đầy đủ.' });
-        }
-
-        if (typeof shipping_fee !== 'number' || typeof total_amount !== 'number') {
-            return res.status(400).json({ message: 'Phí ship và Tổng tiền phải là số.' });
-        }
-
-        const dbAddress = {
-            full_name: address.fullName,
-            phone_number: address.phone,
-            province: address.province,
-            district: address.district,
-            ward: address.ward,
-            street: address.street
-        };
-        
-        const dbItems = items.map(item => ({
-            ...item,
-            product_id: item.product_id?.["_id"] || item.product_id,
-        }));
-
-        const order = new Order({
-            user_id,
-            items: dbItems, 
-            address: dbAddress, 
-            shipping_fee,
-            payment_method,
-            total_amount,
-            status: 'pending',
-            payment_info: {}
-        });
-
-        const savedOrder = await order.save();
-        console.log('✅ Đã lưu đơn hàng thành công:', savedOrder._id);
-
-        
-// --- CHỈ SỬA ĐOẠN NÀY ĐỂ LẤY ẢNH TỪ DATABASE ---
-const firstProduct = await Product.findById(items[0].product_id?.["_id"] || items[0].product_id);
-const productImage = firstProduct ? firstProduct.image : "";
-
-// ⭐ GỬI THÔNG BÁO REAL-TIME CHO USER
-await createAndSendNotification(req.app, user_id, {
-    type: "order",
-    title: "Đặt hàng thành công",
-    message: `Đơn hàng #${savedOrder._id.toString().slice(-6)} đang chờ xác nhận.`,
-    order_id: savedOrder._id,
-    image: productImage // <--- Thay items[0]?.imageUrl bằng productImage vừa lấy ở trên
-});
-
-        // LÀM RỖNG GIỎ HÀNG
-        try {
-            await Cart.findOneAndUpdate(
-                { user_id: user_id },
-                { $set: { items: [] } }
-            );
-            console.log(`✅ Giỏ hàng của user ${user_id} đã được dọn sạch.`);
-        } catch (cartError) {
-            console.error('LỖI khi xóa giỏ hàng:', cartError);
-        }
-
-        res.status(201).json(savedOrder);
-    } catch (error) {
-        console.error('Lỗi createCashOrder:', error);
-        res.status(500).json({ message: 'Tạo đơn hàng thất bại.' });
+    const user_id = req.user?.userId;
+    if (!user_id || !isUuid(user_id)) {
+      return res.status(401).json({ message: "Người dùng chưa được xác thực." });
     }
+
+    let priced;
+    try {
+      priced = await priceOrderItems(items);
+    } catch (e) {
+      if (e instanceof PricingError) return res.status(e.status).json({ message: e.message });
+      throw e;
+    }
+    const { orderItems: normalizedItems, shippingFee: shipping_fee, total: total_amount } = priced;
+
+    const shipping = normalizeShippingAddress(address);
+    if (
+      !shipping ||
+      !shipping.fullName ||
+      !shipping.phone ||
+      !shipping.street
+    ) {
+      return res
+        .status(400)
+        .json({ message: "Địa chỉ giao hàng không đầy đủ." });
+    }
+
+    // Online methods must go through their own payment flow (e.g. /vnpay-order).
+    const method = "cash";
+
+    const savedOrder = await prisma.$transaction(async (tx) => {
+      const order = await tx.order.create({
+        data: {
+          userId: user_id,
+          shipFullName: shipping.fullName,
+          shipPhoneNumber: shipping.phone,
+          shipProvince: shipping.province,
+          shipDistrict: shipping.district,
+          shipWard: shipping.ward,
+          shipStreet: shipping.street,
+          shippingFee: shipping_fee,
+          paymentMethod: method,
+          totalAmount: total_amount,
+          status: "pending",
+          items: {
+            create: normalizedItems,
+          },
+        },
+        include: ORDER_INCLUDE,
+      });
+
+      await clearUserCart(tx, user_id);
+      return order;
+    });
+
+    console.log("✅ Đã lưu đơn hàng thành công:", savedOrder.id);
+
+    const firstProduct = await prisma.product.findUnique({
+      where: { id: normalizedItems[0].productId },
+    });
+    const productImage = firstProduct ? firstProduct.image : "";
+
+    await createAndSendNotification(req.app, user_id, {
+      type: "order",
+      title: "Đặt hàng thành công",
+      message: `Đơn hàng #${savedOrder.id.slice(-6)} đang chờ xác nhận.`,
+      order_id: savedOrder.id,
+      image: productImage,
+      productName: firstProduct?.name,
+    });
+
+    res.status(201).json(serializeOrder(savedOrder));
+  } catch (error) {
+    console.error("Lỗi createCashOrder:", error);
+    res.status(500).json({ message: "Tạo đơn hàng thất bại." });
+  }
 };
 
 // ==========================================
 // 2. LẤY DANH SÁCH ĐƠN HÀNG CỦA USER (CÓ LỌC)
 // ==========================================
 exports.getMyOrders = async (req, res) => {
-    try {
-        const userId = req.user.userId;
-        const statusFilter = req.query.status;
-        const filter = { user_id: userId };
-        
-        if (statusFilter && ORDER_STATUSES.includes(statusFilter)) {
-            filter.status = statusFilter;
-            console.log(`🔍 Lọc trạng thái: ${statusFilter}`);
-        }
-
-        const orders = await Order.find(filter)
-            .populate('items.product_id', 'name image price')
-            .sort({ createdAt: -1 })
-            .lean();
-
-        const formattedOrders = orders.map(order => {
-            const processedItems = order.items.map(item => {
-                const populatedProduct = item.product_id;
-                return {
-                    ...item,
-                    productName: populatedProduct ? populatedProduct.name : 'Sản phẩm đã xóa', 
-                    imageUrl: populatedProduct?.image || '',
-                    unitPrice: item.price || populatedProduct?.price || 0,
-                };
-            });
-            return { ...order, items: processedItems };
-        });
-
-        res.status(200).json(formattedOrders);
-    } catch (error) {
-        console.error("Lỗi getMyOrders:", error);
-        res.status(500).json({ message: "Lỗi Server." });
+  try {
+    const userId = req.user.userId;
+    if (!isUuid(userId)) {
+      return res.status(200).json([]);
     }
+
+    const statusFilter = req.query.status;
+    const where = { userId };
+    if (req.user.isGuest) where.createdAt = { gte: req.user.guestSince };
+    if (statusFilter && ORDER_STATUSES.includes(statusFilter)) {
+      where.status = statusFilter;
+      console.log(`🔍 Lọc trạng thái: ${statusFilter}`);
+    }
+
+    const orders = await prisma.order.findMany({
+      where,
+      include: ORDER_INCLUDE,
+      orderBy: { createdAt: "desc" },
+    });
+
+    const formattedOrders = orders.map((order) =>
+      enrichOrderItems(serializeOrder(order), order)
+    );
+
+    res.status(200).json(formattedOrders);
+  } catch (error) {
+    console.error("Lỗi getMyOrders:", error);
+    res.status(500).json({ message: "Lỗi Server." });
+  }
 };
 
 // ==========================================
 // 3. CHI TIẾT ĐƠN HÀNG
 // ==========================================
 exports.getOrderById = async (req, res) => {
-    try {
-        const order = await Order.findById(req.params.id)
-            .populate('user_id', 'full_name phone_number')
-            .populate('items.product_id', 'name image price')
-            .lean();
-
-        if (!order) return res.status(404).json({ message: 'Không tìm thấy.' });
-
-        // Phân quyền xem
-        if (req.user.role !== 'admin' && order.user_id._id.toString() !== req.user.userId) {
-            return res.status(403).json({ message: 'Không có quyền.' });
-        }
-
-        const processedItems = order.items.map(item => {
-            const prod = item.product_id;
-            return {
-                ...item,
-                productName: prod ? prod.name : 'N/A',
-                imageUrl: prod?.image || '',
-                unitPrice: item.price || prod?.price || 0,
-            };
-        });
-
-        res.status(200).json({ ...order, items: processedItems });
-    } catch (error) {
-        res.status(500).json({ message: 'Lỗi lấy chi tiết.' });
+  try {
+    const { id } = req.params;
+    if (!isUuid(id)) {
+      return res.status(404).json({ message: "Không tìm thấy." });
     }
+
+    const order = await prisma.order.findUnique({
+      where: { id },
+      include: ORDER_INCLUDE,
+    });
+
+    if (!order) return res.status(404).json({ message: "Không tìm thấy." });
+
+    const isStaff = req.user.role === "admin" || req.user.role === "staff";
+    if (!isStaff && order.userId !== req.user.userId) {
+      return res.status(403).json({ message: "Không có quyền." });
+    }
+    if (req.user.isGuest && order.createdAt < req.user.guestSince) {
+      return res.status(404).json({ message: "Không tìm thấy." });
+    }
+
+    res
+      .status(200)
+      .json(enrichOrderItems(serializeOrder(order), order));
+  } catch (error) {
+    res.status(500).json({ message: "Lỗi lấy chi tiết." });
+  }
 };
 
 // ==========================================
 // 4. CẬP NHẬT TRẠNG THÁI (ADMIN)
 // ==========================================
 exports.updateOrderStatus = async (req, res) => {
-    try {
-        const { id } = req.params;
-        const { status: newStatus } = req.body;
+  try {
+    const { id } = req.params;
+    const { status: newStatus } = req.body;
 
-        const order = await Order.findById(id).populate('items.product_id');
-        if (!order) return res.status(404).json({ message: "Không thấy đơn." });
-
-        const currentStatus = order.status;
-
-        if (!isValidOrderStatus(newStatus)) {
-            return res.status(400).json({ message: "Trạng thái không hợp lệ." });
-        }
-        if (!canTransition(currentStatus, newStatus)) {
-            return res.status(400).json({
-                message: `Không thể chuyển từ "${STATUS_LABELS[currentStatus] || currentStatus}" sang "${STATUS_LABELS[newStatus]}".`,
-            });
-        }
-
-        // Trừ kho khi Admin chuyển Chờ xác nhận -> Đã xác nhận
-        if (currentStatus === 'pending' && newStatus === 'confirmed') {
-            for (const item of order.items) {
-                const product = await Product.findById(item.product_id);
-                if (product) {
-                    // Tìm đúng màu và size trong variations
-                    const v = product.variations.find((v) => v.package === item.package);
-                    
-                    if (v) {
-                        if (v.quantity < item.quantity) {
-                            return res.status(400).json({ 
-                                message: `Sản phẩm ${product.name} không đủ tồn kho để xác nhận!` 
-                            });
-                        }
-                        v.quantity -= item.quantity; // TRỪ KHO TẠI ĐÂY
-                        
-                        // Cập nhật trạng thái tổng (Hết hàng/Còn hàng) dựa trên số lượng mới
-                        if (typeof product.updateStatusBasedOnStock === 'function') {
-                            product.updateStatusBasedOnStock();
-                        }
-                        await product.save();
-                    }
-                }
-            }
-        }
-
-        order.status = newStatus;
-        await order.save();
-
-        const productImage = order.items[0]?.product_id?.image || null;
-
-        // ⭐ THÔNG BÁO CHO KHÁCH HÀNG QUA SOCKET
-        await createAndSendNotification(req.app, order.user_id.toString(), {
-            type: "order",
-            title: "Cập nhật đơn hàng",
-            message: `Đơn hàng #${order._id.toString().slice(-6)} đã chuyển sang: ${STATUS_LABELS[newStatus] || newStatus}`,
-            order_id: order._id,
-            image: productImage
-        });
-
-        res.status(200).json({ message: "Thành công", order });
-    } catch (error) {
-        console.error("Lỗi updateOrderStatus:", error);
-        res.status(500).json({ message: "Lỗi." });
+    if (!isUuid(id)) {
+      return res.status(404).json({ message: "Không thấy đơn." });
     }
+
+    const order = await prisma.order.findUnique({
+      where: { id },
+      include: {
+        items: {
+          include: {
+            product: { select: { id: true, name: true, image: true } },
+          },
+        },
+      },
+    });
+    if (!order) return res.status(404).json({ message: "Không thấy đơn." });
+
+    const currentStatus = order.status;
+
+    if (!isValidOrderStatus(newStatus)) {
+      return res.status(400).json({ message: "Trạng thái không hợp lệ." });
+    }
+    if (!canTransition(currentStatus, newStatus)) {
+      return res.status(400).json({
+        message: `Không thể chuyển từ "${STATUS_LABELS[currentStatus] || currentStatus}" sang "${STATUS_LABELS[newStatus]}".`,
+      });
+    }
+
+    let updatedOrder;
+    try {
+      updatedOrder = await prisma.$transaction(async (tx) => {
+        if (currentStatus === "pending" && newStatus === "confirmed") {
+          await decrementStockForOrder(tx, order.items);
+        }
+
+        return tx.order.update({
+          where: { id },
+          data: { status: newStatus },
+          include: ORDER_INCLUDE,
+        });
+      });
+    } catch (stockErr) {
+      if (stockErr.status === 400) {
+        return res.status(400).json({ message: stockErr.message });
+      }
+      throw stockErr;
+    }
+
+    const productImage = order.items[0]?.product?.image || order.items[0]?.image || null;
+
+    await createAndSendNotification(req.app, order.userId, {
+      type: "order",
+      title: "Cập nhật đơn hàng",
+      message: `Đơn hàng #${order.id.slice(-6)} đã chuyển sang: ${STATUS_LABELS[newStatus] || newStatus}`,
+      order_id: order.id,
+      image: productImage,
+    });
+
+    res.status(200).json({
+      message: "Thành công",
+      order: serializeOrder(updatedOrder),
+    });
+  } catch (error) {
+    console.error("Lỗi updateOrderStatus:", error);
+    res.status(500).json({ message: "Lỗi." });
+  }
 };
 
 // ==========================================
 // 5. HỦY ĐƠN HÀNG
 // ==========================================
 exports.cancelOrder = async (req, res) => {
-    return res.status(400).json({ message: "Không hỗ trợ hủy đơn hàng." });
+  return res.status(400).json({ message: "Không hỗ trợ hủy đơn hàng." });
 };
 
 // ==========================================
 // 6. CÁC HÀM CÒN LẠI (ADMIN & VNPAY)
 // ==========================================
 exports.getAllOrders = async (req, res) => {
-    try {
-        const { status, sort } = req.query;
-        const filter = status ? { status } : {};
-        const orders = await Order.find(filter)
-            .populate('user_id', 'full_name phone_number')
-            .populate('items.product_id', 'name')
-            .sort({ createdAt: sort === 'asc' ? 1 : -1 })
-            .lean();
-        res.status(200).json(orders);
-    } catch (err) { res.status(500).json({ message: 'Lỗi.' }); }
+  try {
+    const { status, sort } = req.query;
+    const where = status ? { status } : {};
+    const orders = await prisma.order.findMany({
+      where,
+      include: ORDER_INCLUDE,
+      orderBy: { createdAt: sort === "asc" ? "asc" : "desc" },
+    });
+    res.status(200).json(orders.map(serializeOrder));
+  } catch (err) {
+    res.status(500).json({ message: "Lỗi." });
+  }
 };
 
-// File: controllers/order.controller.js
-
 exports.createVNPayOrder = async (req, res) => {
-    try {
-        const { items, shippingAddress, shipping_fee, total_amount } = req.body;
-        const user_id = req.user?.userId;
+  try {
+    const { items, shippingAddress } = req.body;
+    const user_id = req.user?.userId;
 
-        // 1. Log để kiểm tra dữ liệu đầu vào
-        console.log("Dữ liệu nhận được để tạo link VNPay:", { items, shippingAddress });
-
-        const tempTransactionId = new mongoose.Types.ObjectId();
-        const ipAddr = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
-        
-        // 2. PHẢI ĐÓNG GÓI ĐỦ DỮ LIỆU Ở ĐÂY
-        const paymentData = {
-            order_id: tempTransactionId.toString(), 
-            total: total_amount,
-            ipAddr: ipAddr,
-            user_id: user_id,
-            // Đây là phần bị thiếu của bạn:
-            order_details: { 
-                items, 
-                shippingAddress, 
-                shipping_fee, 
-                total_amount 
-            } 
-        };
-
-        const vnpayResponse = await vnpayService.createPaymentUrl(paymentData);
-
-        if (vnpayResponse.success) {
-            res.status(201).json({
-                success: true,
-                paymentUrl: vnpayResponse.paymentUrl
-            });
-        } else {
-            res.status(400).json({ success: false, message: "Lỗi tạo link thanh toán" });
-        }
-    } catch (err) {
-        console.error('Lỗi createVNPayOrder:', err);
-        res.status(500).json({ success: false, message: 'Lỗi server.' });
+    if (!user_id || !isUuid(user_id)) {
+      return res
+        .status(401)
+        .json({ success: false, message: "Người dùng chưa được xác thực." });
     }
+
+    const tempTransactionId = randomUUID();
+    const paymentData = {
+      order_id: tempTransactionId,
+      ipAddr: req.ip,
+      user_id: user_id,
+      order_details: {
+        items,
+        shippingAddress,
+      },
+    };
+
+    const vnpayResponse = await vnpayService.createPaymentUrl(paymentData);
+
+    if (vnpayResponse.success) {
+      res.status(201).json({
+        success: true,
+        paymentUrl: vnpayResponse.paymentUrl,
+      });
+    } else {
+      res
+        .status(400)
+        .json({ success: false, message: vnpayResponse.message || "Lỗi tạo link thanh toán" });
+    }
+  } catch (err) {
+    console.error("Lỗi createVNPayOrder:", err);
+    res.status(500).json({ success: false, message: "Lỗi server." });
+  }
 };
 
 exports.createOrder = exports.createCashOrder;

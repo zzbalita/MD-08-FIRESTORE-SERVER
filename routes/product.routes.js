@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const productController = require("../controllers/product.controller");
 const upload = require("../middlewares/upload");
+const authAdminOrStaff = require("../middlewares/authAdminOrStaff");
 
 // Middleware: chấp nhận upload nhiều loại trường
 const multiUpload = upload.fields([
@@ -21,25 +22,25 @@ router.get("/newest", productController.getNewestProducts);
 router.get('/related/by-category', productController.getRelatedProductsByCategory);
 
 // GET - lấy sản phẩm bao gồm cả đã xóa (cho app xem lịch sử đơn hàng)
-router.get("/include-deleted/:id", productController.getProductByIdIncludeDeleted);
+router.get("/include-deleted/:id", authAdminOrStaff, productController.getProductByIdIncludeDeleted);
 
 // GET - chi tiết sản phẩm (không bao gồm đã xóa)
 router.get("/:id", productController.getProductById);
 
 // POST - thêm sản phẩm
-router.post("/", multiUpload, productController.createProduct);
+router.post("/", authAdminOrStaff, multiUpload, productController.createProduct);
 
 // PUT - cập nhật sản phẩm
-router.put("/:id", multiUpload, productController.updateProduct);
+router.put("/:id", authAdminOrStaff, multiUpload, productController.updateProduct);
 
 // DELETE - xóa sản phẩm
-router.delete("/:id", productController.deleteProduct);
+router.delete("/:id", authAdminOrStaff, productController.deleteProduct);
 
 // PUT /api/admin/products/:id/featured
-router.put("/:id/featured", productController.toggleFeatured);
+router.put("/:id/featured", authAdminOrStaff, productController.toggleFeatured);
 
 // POST - Nhập hàng
-router.post("/:id/restock", productController.restockProduct);
+router.post("/:id/restock", authAdminOrStaff, productController.restockProduct);
 
 
 

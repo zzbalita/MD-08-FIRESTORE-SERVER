@@ -1,52 +1,58 @@
-const Chat = require('../models/Chat');
-const AdminChat = require('../models/AdminChat');
-const ChatMessage = require('../models/ChatMessage');
-const User = require('../models/User');
-const Admin = require('../models/Admin');
-
 /**
- * Chat Service - Handles all chat-related business logic
+ * Legacy Chat Service — thin-wraps ChatSupportService (Prisma).
+ * Preserves older API shapes used by /api/chat-new.
  */
+const ChatSupportService = require('./chatSupportService');
+
+function roomIdFromSession(sessionId, chatType = 'bot') {
+  // Older clients used session ids; map to room_id convention when possible
+  if (!sessionId) return null;
+  if (sessionId.includes('_bot') || sessionId.includes('_admin') || chatType) {
+    return sessionId;
+  }
+  return sessionId;
+}
+
+function mapMessagesToLegacy(messages) {
+  return (messages || []).map((m) => ({
+    message_id: m.id || m._id,
+    text: m.message,
+    is_user: m.sender_type === 'user' || m.is_from_user,
+    timestamp: m.timestamp || m.created_at,
+    response_type: m.bot_metadata?.response_type,
+    sender_type: m.sender_type,
+  }));
+}
+
 class ChatService {
-  
-  /**
-   * Create a new bot chat session
-   */
   static async createBotChatSession(userId, sessionId) {
     try {
-      const chat = await Chat.findOrCreateSession(userId, sessionId, 'bot');
+      const result = await ChatSupportService.startChatSupport(userId, 'bot');
       return {
         success: true,
         data: {
-          sessionId: chat.session_id,
-          messages: chat.getRecentMessages(50),
-          created_at: chat.created_at,
-          isExisting: false
-        }
+          sessionId: result.data.room.room_id,
+          messages: mapMessagesToLegacy(result.data.messages),
+          created_at: new Date(),
+          isExisting: !result.data.is_new_chat,
+        },
       };
     } catch (error) {
       throw new Error(`Failed to create bot chat session: ${error.message}`);
     }
   }
 
-  /**
-   * Create a new admin chat session
-   */
   static async createAdminChatSession(userId, sessionId) {
     try {
-      console.log('Creating admin chat session:', { userId, sessionId });
-      
-      const chat = await AdminChat.findOrCreateSession(userId, sessionId);
-      console.log('Admin chat session created/found:', chat);
-      
+      const result = await ChatSupportService.startChatSupport(userId, 'admin');
       return {
         success: true,
         data: {
-          sessionId: chat.session_id,
-          messages: chat.getRecentMessages(50),
-          created_at: chat.created_at,
-          isExisting: false
-        }
+          sessionId: result.data.room.room_id,
+          messages: mapMessagesToLegacy(result.data.messages),
+          created_at: new Date(),
+          isExisting: !result.data.is_new_chat,
+        },
       };
     } catch (error) {
       console.error('Error in createAdminChatSession:', error);
@@ -54,354 +60,306 @@ class ChatService {
     }
   }
 
-  /**
-   * Send a message to bot chat
-   */
   static async sendBotMessage(sessionId, userId, messageText) {
     try {
-      const chat = await Chat.findOne({ session_id: sessionId, user_id: userId });
-      if (!chat) {
-        throw new Error('Chat session not found');
-      }
-
-      // Add user message
-      const userMessage = chat.addMessage(messageText, true);
-      await chat.save();
-
-      // Generate bot response (placeholder - replace with actual AI logic)
-      const botResponse = await this.generateBotResponse(messageText);
-      
-      // Add bot response
-      const botMessage = chat.addMessage(botResponse.text, false, botResponse.type);
-      await chat.save();
-
+      const roomId = roomIdFromSession(sessionId, 'bot') || sessionId;
+      const result = await ChatSupportService.sendMessage(roomId, userId, messageText, 'user');
       return {
         success: true,
         data: {
-          userMessage: userMessage,
-          botMessage: botMessage
-        }
+          userMessage: {
+            message_id: result.data.user_message.id,
+            text: result.data.user_message.message,
+            is_user: true,
+            timestamp: result.data.user_message.timestamp,
+          },
+          botMessage: result.data.bot_response
+            ? {
+                message_id: result.data.bot_response.id,
+                text: result.data.bot_response.message,
+                is_user: false,
+                timestamp: result.data.bot_response.timestamp,
+                response_type: result.data.bot_response.bot_metadata?.response_type,
+              }
+            : null,
+        },
       };
     } catch (error) {
       throw new Error(`Failed to send bot message: ${error.message}`);
     }
   }
 
-  /**
-   * Send a message to admin chat
-   */
   static async sendAdminMessage(sessionId, userId, messageText) {
     try {
-      const chat = await AdminChat.findOne({ session_id: sessionId, user_id: userId });
-      if (!chat) {
-        throw new Error('Admin chat session not found');
-      }
-
-      // Add user message
-      const userMessage = chat.addMessage(messageText, true);
-      await chat.save();
-
+      const roomId = roomIdFromSession(sessionId, 'admin') || sessionId;
+      const result = await ChatSupportService.sendMessage(roomId, userId, messageText, 'user');
       return {
         success: true,
         data: {
-          message: userMessage
-        }
+          message: {
+            message_id: result.data.user_message.id,
+            text: result.data.user_message.message,
+            is_user: true,
+            timestamp: result.data.user_message.timestamp,
+          },
+        },
       };
     } catch (error) {
       throw new Error(`Failed to send admin message: ${error.message}`);
     }
   }
 
-  /**
-   * Send admin response to user
-   */
   static async sendAdminResponse(sessionId, adminId, messageText) {
     try {
-      const chat = await AdminChat.findOne({ session_id: sessionId });
-      if (!chat) {
-        throw new Error('Admin chat session not found');
-      }
-
-      // Add admin message
-      const adminMessage = chat.addMessage(messageText, false, 'text', adminId);
-      await chat.save();
-
+      const roomId = roomIdFromSession(sessionId, 'admin') || sessionId;
+      const result = await ChatSupportService.sendAdminResponse(roomId, adminId, messageText);
       return {
         success: true,
         data: {
-          message: adminMessage
-        }
+          message: {
+            message_id: result.data.message.id,
+            text: result.data.message.message,
+            is_user: false,
+            timestamp: result.data.message.timestamp,
+            admin_id: adminId,
+          },
+        },
       };
     } catch (error) {
       throw new Error(`Failed to send admin response: ${error.message}`);
     }
   }
 
-  /**
-   * Get chat history
-   */
   static async getChatHistory(sessionId, userId, chatType = 'bot') {
     try {
-      let chat;
-      if (chatType === 'admin') {
-        chat = await AdminChat.findOne({ session_id: sessionId, user_id: userId });
-      } else {
-        chat = await Chat.findOne({ session_id: sessionId, user_id: userId });
+      const roomId = roomIdFromSession(sessionId, chatType) || sessionId;
+      // Admin history may pass null userId — load messages directly
+      if (!userId) {
+        const messages = await ChatSupportService.getChatHistoryMessages(roomId, 50);
+        return {
+          success: true,
+          data: {
+            sessionId: roomId,
+            messages: mapMessagesToLegacy(messages),
+            status: 'active',
+            last_activity: messages[messages.length - 1]?.timestamp || null,
+          },
+        };
       }
-
-      if (!chat) {
-        throw new Error('Chat session not found');
-      }
-
+      const result = await ChatSupportService.getChatHistory(roomId, userId, 50);
       return {
         success: true,
         data: {
-          sessionId: chat.session_id,
-          messages: chat.getRecentMessages(50),
-          status: chat.status,
-          last_activity: chat.last_activity
-        }
+          sessionId: roomId,
+          messages: mapMessagesToLegacy(result.data.messages),
+          status: 'active',
+          last_activity: result.data.messages?.[result.data.messages.length - 1]?.timestamp || null,
+        },
       };
     } catch (error) {
       throw new Error(`Failed to get chat history: ${error.message}`);
     }
   }
 
-  /**
-   * Get user's chat sessions
-   */
   static async getUserChatSessions(userId, page = 1, limit = 10) {
     try {
-      const skip = (page - 1) * limit;
-      
-      // Get bot chats
-      const botChats = await Chat.findBotChatSessions(userId)
-        .skip(skip)
-        .limit(limit);
-      
-      // Get admin chats
-      const adminChats = await AdminChat.find({ user_id: userId, status: { $in: ['waiting', 'active'] } })
-        .sort({ last_activity: -1 })
-        .skip(skip)
-        .limit(limit);
-
-      const totalBot = await Chat.countDocuments({ user_id: userId, type: 'bot' });
-      const totalAdmin = await AdminChat.countDocuments({ user_id: userId });
+      const result = await ChatSupportService.getUserChatRooms(userId);
+      const rooms = result.data.rooms || [];
+      const botChats = rooms.filter((r) => r.room_type === 'bot');
+      const adminChats = rooms.filter((r) => r.room_type === 'admin');
 
       return {
         success: true,
         data: {
-          botChats: botChats,
-          adminChats: adminChats,
+          botChats: botChats.slice(0, limit),
+          adminChats: adminChats.slice(0, limit),
           pagination: {
             current_page: parseInt(page),
-            total_pages: Math.ceil(Math.max(totalBot, totalAdmin) / limit),
-            total_bot_chats: totalBot,
-            total_admin_chats: totalAdmin
-          }
-        }
+            total_pages: Math.ceil(Math.max(botChats.length, adminChats.length) / limit) || 1,
+            total_bot_chats: botChats.length,
+            total_admin_chats: adminChats.length,
+          },
+        },
       };
     } catch (error) {
       throw new Error(`Failed to get user chat sessions: ${error.message}`);
     }
   }
 
-  /**
-   * Get admin chat sessions (for admin dashboard)
-   */
   static async getAdminChatSessions(adminId = null, page = 1, limit = 20, status = 'active') {
     try {
-      const skip = (page - 1) * limit;
-      
-      let query = { status: status };
-      if (adminId) {
-        query.assigned_admin = adminId;
-      }
+      // Map legacy statuses
+      let filterStatus = status;
+      if (status === 'waiting') filterStatus = 'active';
+      if (status === 'resolved') filterStatus = 'closed';
 
-      const chats = await AdminChat.find(query)
-        .populate('user_id', 'name email')
-        .populate('assigned_admin', 'username')
-        .sort({ last_activity: -1 })
-        .skip(skip)
-        .limit(limit);
-
-      const total = await AdminChat.countDocuments(query);
+      const result = await ChatSupportService.getAdminChatRooms(
+        adminId,
+        filterStatus,
+        parseInt(page),
+        parseInt(limit)
+      );
 
       return {
         success: true,
         data: {
-          sessions: chats,
-          pagination: {
-            current_page: parseInt(page),
-            total_pages: Math.ceil(total / limit),
-            total_sessions: total,
-            has_next: page * limit < total,
-            has_prev: page > 1
-          }
-        }
+          sessions: (result.data.rooms || []).map((r) => ({
+            session_id: r.room_id,
+            room_id: r.room_id,
+            user_id: r.user,
+            assigned_admin: r.admin,
+            status: r.status,
+            last_activity: r.last_activity,
+            last_message: r.last_message,
+          })),
+          pagination: result.data.pagination,
+        },
       };
     } catch (error) {
       throw new Error(`Failed to get admin chat sessions: ${error.message}`);
     }
   }
 
-  /**
-   * Assign admin to chat
-   */
   static async assignAdminToChat(sessionId, adminId) {
     try {
-      const chat = await AdminChat.findOne({ session_id: sessionId });
-      if (!chat) {
-        throw new Error('Admin chat session not found');
+      const room = await ChatSupportService.findRoomByRoomId(sessionId);
+      if (!room) throw new Error('Admin chat session not found');
+
+      const { prisma } = require('../config/prisma');
+      const { isUuid } = require('../utils/serialize');
+      if (isUuid(String(adminId))) {
+        await prisma.chatRoom.update({
+          where: { id: room.id },
+          data: { adminId: String(adminId), status: 'active' },
+        });
       }
 
-      await chat.assignAdmin(adminId);
       return {
         success: true,
-        data: {
-          message: 'Admin assigned successfully'
-        }
+        data: { message: 'Admin assigned successfully' },
       };
     } catch (error) {
       throw new Error(`Failed to assign admin: ${error.message}`);
     }
   }
 
-  /**
-   * Resolve admin chat
-   */
   static async resolveAdminChat(sessionId, adminId, note = '') {
     try {
-      const chat = await AdminChat.findOne({ session_id: sessionId });
-      if (!chat) {
-        throw new Error('Admin chat session not found');
-      }
-
-      await chat.resolveChat(adminId, note);
+      const room = await ChatSupportService.findRoomByRoomId(sessionId);
+      if (!room) throw new Error('Admin chat session not found');
+      const { prisma } = require('../config/prisma');
+      await prisma.chatRoom.update({
+        where: { id: room.id },
+        data: {
+          status: 'closed',
+          metadata: { ...(room.metadata || {}), resolve_note: note, resolved_by: adminId },
+        },
+      });
+      await prisma.chatRoomParticipant.deleteMany({ where: { chatRoomId: room.id } });
       return {
         success: true,
-        data: {
-          message: 'Chat resolved successfully'
-        }
+        data: { message: 'Chat resolved successfully' },
       };
     } catch (error) {
       throw new Error(`Failed to resolve admin chat: ${error.message}`);
     }
   }
 
-  /**
-   * Close chat session
-   */
   static async closeChatSession(sessionId, userId, chatType = 'bot') {
     try {
-      let chat;
-      if (chatType === 'admin') {
-        chat = await AdminChat.findOne({ session_id: sessionId, user_id: userId });
-      } else {
-        chat = await Chat.findOne({ session_id: sessionId, user_id: userId });
-      }
-
-      if (!chat) {
-        throw new Error('Chat session not found');
-      }
-
-      chat.status = 'closed';
-      await chat.save();
-
+      await ChatSupportService.closeChatRoom(sessionId, userId);
       return {
         success: true,
-        data: {
-          message: 'Chat session closed successfully'
-        }
+        data: { message: 'Chat session closed successfully' },
       };
     } catch (error) {
       throw new Error(`Failed to close chat session: ${error.message}`);
     }
   }
 
-  /**
-   * Generate bot response (placeholder - replace with actual AI logic)
-   */
   static async generateBotResponse(message) {
-    // This is a placeholder - replace with actual AI integration
     const responses = {
-      greeting: {
-        text: 'Chào bạn! Tôi có thể giúp gì cho bạn?',
-        type: 'greeting'
-      },
+      greeting: { text: 'Chào bạn! Tôi có thể giúp gì cho bạn?', type: 'greeting' },
       product: {
         text: 'Bạn đang tìm sản phẩm gì? Tôi có thể giúp bạn tìm kiếm.',
-        type: 'product_info'
+        type: 'product_info',
       },
       shipping: {
         text: 'Thông tin về phí ship và thời gian giao hàng sẽ được cập nhật sớm nhất.',
-        type: 'shipping'
+        type: 'shipping',
       },
       default: {
         text: 'Cảm ơn bạn đã liên hệ. Tôi sẽ chuyển tin nhắn của bạn đến nhân viên hỗ trợ.',
-        type: 'info'
-      }
+        type: 'info',
+      },
     };
 
     const lowerMessage = message.toLowerCase();
-    
-    if (lowerMessage.includes('chào') || lowerMessage.includes('hello')) {
-      return responses.greeting;
-    } else if (lowerMessage.includes('sản phẩm') || lowerMessage.includes('áo')) {
-      return responses.product;
-    } else if (lowerMessage.includes('ship') || lowerMessage.includes('giao hàng')) {
-      return responses.shipping;
-    } else {
-      return responses.default;
-    }
+    if (lowerMessage.includes('chào') || lowerMessage.includes('hello')) return responses.greeting;
+    if (lowerMessage.includes('sản phẩm') || lowerMessage.includes('áo')) return responses.product;
+    if (lowerMessage.includes('ship') || lowerMessage.includes('giao hàng')) return responses.shipping;
+    return responses.default;
   }
 
-  /**
-   * Get chat statistics
-   */
   static async getChatStatistics(userId = null, adminId = null) {
     try {
-      let stats = {};
+      const { prisma } = require('../config/prisma');
 
       if (userId) {
-        // User-specific stats
-        const botChats = await Chat.find({ user_id: userId, type: 'bot' });
-        const adminChats = await AdminChat.find({ user_id: userId });
-        
-        stats = {
-          total_bot_chats: botChats.length,
-          total_admin_chats: adminChats.length,
-          active_chats: adminChats.filter(chat => chat.status === 'active').length,
-          resolved_chats: adminChats.filter(chat => chat.status === 'resolved').length
-        };
-      } else if (adminId) {
-        // Admin-specific stats
-        const assignedChats = await AdminChat.find({ assigned_admin: adminId });
-        
-        stats = {
-          total_assigned_chats: assignedChats.length,
-          active_chats: assignedChats.filter(chat => chat.status === 'active').length,
-          resolved_chats: assignedChats.filter(chat => chat.status === 'resolved').length,
-          avg_response_time: assignedChats.reduce((sum, chat) => sum + (chat.avg_response_time || 0), 0) / assignedChats.length
-        };
-      } else {
-        // Global stats
-        const totalBotChats = await Chat.countDocuments();
-        const totalAdminChats = await AdminChat.countDocuments();
-        const waitingChats = await AdminChat.countDocuments({ status: 'waiting' });
-        const activeChats = await AdminChat.countDocuments({ status: 'active' });
-        
-        stats = {
-          total_bot_chats: totalBotChats,
-          total_admin_chats: totalAdminChats,
-          waiting_chats: waitingChats,
-          active_chats: activeChats
+        const botChats = await prisma.chatRoom.count({
+          where: { userRef: String(userId), roomType: 'bot' },
+        });
+        const adminChats = await prisma.chatRoom.count({
+          where: { userRef: String(userId), roomType: 'admin' },
+        });
+        const activeChats = await prisma.chatRoom.count({
+          where: { userRef: String(userId), roomType: 'admin', status: 'active' },
+        });
+        const resolvedChats = await prisma.chatRoom.count({
+          where: { userRef: String(userId), roomType: 'admin', status: 'closed' },
+        });
+
+        return {
+          success: true,
+          data: {
+            total_bot_chats: botChats,
+            total_admin_chats: adminChats,
+            active_chats: activeChats,
+            resolved_chats: resolvedChats,
+          },
         };
       }
 
+      if (adminId) {
+        const assigned = await prisma.chatRoom.findMany({
+          where: { adminId: String(adminId), roomType: 'admin' },
+        });
+        return {
+          success: true,
+          data: {
+            total_assigned_chats: assigned.length,
+            active_chats: assigned.filter((c) => c.status === 'active').length,
+            resolved_chats: assigned.filter((c) => c.status === 'closed').length,
+            avg_response_time: 0,
+          },
+        };
+      }
+
+      const [totalBotChats, totalAdminChats, waitingChats, activeChats] = await Promise.all([
+        prisma.chatRoom.count({ where: { roomType: 'bot' } }),
+        prisma.chatRoom.count({ where: { roomType: 'admin' } }),
+        prisma.chatRoom.count({ where: { roomType: 'admin', status: 'active', adminId: null } }),
+        prisma.chatRoom.count({ where: { roomType: 'admin', status: 'active' } }),
+      ]);
+
       return {
         success: true,
-        data: stats
+        data: {
+          total_bot_chats: totalBotChats,
+          total_admin_chats: totalAdminChats,
+          waiting_chats: waitingChats,
+          active_chats: activeChats,
+        },
       };
     } catch (error) {
       throw new Error(`Failed to get chat statistics: ${error.message}`);

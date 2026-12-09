@@ -1,227 +1,291 @@
-const Cart = require('../models/Cart');
-const Product = require('../models/Product');
+const { prisma } = require("../config/prisma");
+const {
+  serializeCart,
+  isUuid,
+  numberish,
+  pickProductId,
+} = require("../utils/serialize");
 
-// --- HÀM HỖ TRỢ: XÁC ĐỊNH USER ID (HOẶC GUEST ID) ---
-// Hàm này lấy ID theo thứ tự ưu tiên:
-// 1. User ID từ token (req.user.userId)
-// 2. Guest ID từ request body (req.body.guestId)
-// 3. Guest ID từ query parameter (req.query.guestId)
-const getUserIdOrGuestId = (req) => {
-    // 1. Ưu tiên lấy User ID từ token
-    if (req.user && req.user.userId) {
-        return req.user.userId;
-    }
-
-    // 2. Nếu là Guest, lấy Guest ID từ body (POST/PUT/DELETE) hoặc query (GET)
-    return req.body.guestId || req.query.guestId || null;
+const CART_INCLUDE = {
+  items: {
+    include: {
+      product: {
+        include: {
+          images: { orderBy: { sortOrder: "asc" } },
+          variations: true,
+          descriptionValues: true,
+        },
+      },
+    },
+    orderBy: { createdAt: "asc" },
+  },
 };
 
+// Carts belong to registered users only; a client-supplied guestId would let
+// anyone read or edit another user's cart by UUID.
+const getUserIdOrGuestId = (req) => req.user?.userId || null;
+
+async function getOrCreateCart(userId) {
+  let cart = await prisma.cart.findUnique({
+    where: { userId },
+    include: CART_INCLUDE,
+  });
+  if (!cart) {
+    cart = await prisma.cart.create({
+      data: { userId },
+      include: CART_INCLUDE,
+    });
+  }
+  return cart;
+}
+
+async function reloadCart(cartId) {
+  return prisma.cart.findUnique({
+    where: { id: cartId },
+    include: CART_INCLUDE,
+  });
+}
 
 // Lấy giỏ hàng của user
 exports.getCart = async (req, res) => {
-    try {
-        const userId = getUserIdOrGuestId(req); // ⭐ Dùng hàm hỗ trợ
+  try {
+    const userId = getUserIdOrGuestId(req);
 
-        if (!userId) {
-            // Nếu không có ID nào, trả về giỏ hàng trống và mã 200 (Guest chưa có giỏ)
-            return res.status(200).json({ items: [] });
-        }
-
-        let cart = await Cart.findOne({ user_id: userId })
-            .populate('items.product_id', 'name image price variations');
-
-        if (!cart) {
-            // Tạo giỏ hàng mới nếu chưa có
-            cart = new Cart({ user_id: userId, items: [] });
-            await cart.save();
-        }
-
-        res.status(200).json(cart);
-    } catch (error) {
-        console.error('Lỗi khi lấy giỏ hàng:', error);
-        res.status(500).json({ message: 'Không thể lấy giỏ hàng.' });
+    if (!userId || !isUuid(userId)) {
+      return res.status(200).json({ items: [] });
     }
+
+    const cart = await getOrCreateCart(userId);
+    res.status(200).json(serializeCart(cart));
+  } catch (error) {
+    console.error("Lỗi khi lấy giỏ hàng:", error);
+    res.status(500).json({ message: "Không thể lấy giỏ hàng." });
+  }
 };
 
 // Thêm sản phẩm vào giỏ hàng
 exports.addToCart = async (req, res) => {
-    try {
-        const userId = getUserIdOrGuestId(req); // ⭐ Dùng hàm hỗ trợ
-        const { product_id, name, image, package: packageName, quantity, price } = req.body;
+  try {
+    const userId = getUserIdOrGuestId(req);
+    const { image, package: packageName } = req.body;
+    const quantity = Number(req.body.quantity);
+    const product_id = pickProductId(req.body) || req.body.product_id;
 
-        if (!userId) {
-            // ⭐ Báo lỗi nếu không có cả User ID và Guest ID
-            return res.status(401).json({ message: 'Vui lòng đăng nhập hoặc cung cấp Guest ID để thêm sản phẩm.' });
-        }
-
-        // Validate input
-        if (!product_id || !name || !packageName || !quantity || !price) {
-            return res.status(400).json({
-                message: 'Thiếu thông tin sản phẩm: product_id, name, package, quantity, price.'
-            });
-        }
-
-        // Kiểm tra sản phẩm có tồn tại không
-        const product = await Product.findById(product_id);
-        if (!product) {
-            return res.status(404).json({ message: 'Không tìm thấy sản phẩm.' });
-        }
-
-        // Kiểm tra biến thể có đủ hàng không
-        const variant = product.variations.find((v) => v.package === packageName);
-
-        if (!variant || variant.quantity < quantity) {
-            return res.status(400).json({
-                message: `Sản phẩm ${name} (${packageName}) không đủ hàng trong kho.`
-            });
-        }
-
-        // Tìm hoặc tạo giỏ hàng
-        let cart = await Cart.findOne({ user_id: userId });
-        if (!cart) {
-            cart = new Cart({ user_id: userId, items: [] });
-        }
-
-        // Kiểm tra sản phẩm đã có trong giỏ chưa (cùng product_id, size, color)
-        const existingItemIndex = cart.items.findIndex(
-            (item) =>
-                item.product_id.toString() === product_id &&
-                item.package === packageName
-        );
-
-        if (existingItemIndex > -1) {
-            // Cập nhật số lượng nếu đã có
-            cart.items[existingItemIndex].quantity += quantity;
-        } else {
-            // Thêm mới nếu chưa có
-            cart.items.push({
-                product_id,
-                name,
-                image,
-                package: packageName,
-                quantity,
-                price
-            });
-        }
-
-        await cart.save();
-
-        res.status(200).json({
-            message: 'Đã thêm sản phẩm vào giỏ hàng.',
-            cart
-        });
-    } catch (error) {
-        console.error('Lỗi khi thêm vào giỏ hàng:', error);
-        res.status(500).json({ message: 'Không thể thêm sản phẩm vào giỏ hàng.' });
+    if (!userId || !isUuid(userId)) {
+      return res.status(401).json({
+        message: "Vui lòng đăng nhập để thêm sản phẩm.",
+      });
     }
+
+    if (!product_id || !packageName || !Number.isInteger(quantity) || quantity < 1 || quantity > 1000) {
+      return res.status(400).json({
+        message: "Thiếu thông tin sản phẩm: product_id, package, quantity.",
+      });
+    }
+
+    if (!isUuid(product_id)) {
+      return res.status(400).json({ message: "ID sản phẩm không hợp lệ." });
+    }
+
+    const product = await prisma.product.findUnique({
+      where: { id: product_id },
+      include: { variations: true },
+    });
+    if (!product || product.isDeleted) {
+      return res.status(404).json({ message: "Không tìm thấy sản phẩm." });
+    }
+    const name = product.name;
+
+    const variant = product.variations.find(
+      (v) => v.packageName === packageName
+    );
+    if (!variant || variant.quantity < quantity) {
+      return res.status(400).json({
+        message: `Sản phẩm ${name} (${packageName}) không đủ hàng trong kho.`,
+      });
+    }
+
+    const cart = await getOrCreateCart(userId);
+
+    const existing = await prisma.cartItem.findUnique({
+      where: {
+        cartId_productId_packageName: {
+          cartId: cart.id,
+          productId: product_id,
+          packageName,
+        },
+      },
+    });
+
+    if (existing) {
+      await prisma.cartItem.update({
+        where: { id: existing.id },
+        data: { quantity: existing.quantity + Number(quantity) },
+      });
+    } else {
+      await prisma.cartItem.create({
+        data: {
+          cartId: cart.id,
+          productId: product_id,
+          name,
+          image: image || product.image,
+          packageName,
+          quantity: Number(quantity),
+          price: numberish(product.price),
+        },
+      });
+    }
+
+    const updated = await reloadCart(cart.id);
+    res.status(200).json({
+      message: "Đã thêm sản phẩm vào giỏ hàng.",
+      cart: serializeCart(updated),
+    });
+  } catch (error) {
+    console.error("Lỗi khi thêm vào giỏ hàng:", error);
+    res.status(500).json({ message: "Không thể thêm sản phẩm vào giỏ hàng." });
+  }
 };
 
 // Cập nhật số lượng sản phẩm trong giỏ
 exports.updateCartItem = async (req, res) => {
-    try {
-        const userId = getUserIdOrGuestId(req); // ⭐ Dùng hàm hỗ trợ
-        const { itemId } = req.params;
-        const { quantity } = req.body;
+  try {
+    const userId = getUserIdOrGuestId(req);
+    const { itemId } = req.params;
+    const { quantity } = req.body;
 
-        if (!userId) {
-            return res.status(401).json({ message: 'Vui lòng đăng nhập hoặc cung cấp Guest ID để cập nhật giỏ hàng.' });
-        }
-
-        if (!quantity || quantity < 1) {
-            return res.status(400).json({ message: 'Số lượng phải lớn hơn 0.' });
-        }
-
-        const cart = await Cart.findOne({ user_id: userId });
-        if (!cart) {
-            return res.status(404).json({ message: 'Không tìm thấy giỏ hàng.' });
-        }
-
-        const item = cart.items.id(itemId);
-        if (!item) {
-            return res.status(404).json({ message: 'Không tìm thấy sản phẩm trong giỏ hàng.' });
-        }
-
-        // Kiểm tra kho
-        const product = await Product.findById(item.product_id);
-        if (product) {
-            const variant = product.variations.find((v) => v.package === item.package);
-
-            if (!variant || variant.quantity < quantity) {
-                return res.status(400).json({
-                    message: `Sản phẩm ${item.name} không đủ hàng. Còn lại: ${variant?.quantity || 0}`
-                });
-            }
-        }
-
-        item.quantity = quantity;
-        await cart.save();
-
-        res.status(200).json({
-            message: 'Đã cập nhật số lượng sản phẩm.',
-            cart
-        });
-    } catch (error) {
-        console.error('Lỗi khi cập nhật giỏ hàng:', error);
-        res.status(500).json({ message: 'Không thể cập nhật giỏ hàng.' });
+    if (!userId || !isUuid(userId)) {
+      return res.status(401).json({
+        message:
+          "Vui lòng đăng nhập hoặc cung cấp Guest ID để cập nhật giỏ hàng.",
+      });
     }
+
+    if (!Number.isInteger(Number(quantity)) || quantity < 1 || quantity > 1000) {
+      return res.status(400).json({ message: "Số lượng phải lớn hơn 0." });
+    }
+
+    if (!isUuid(itemId)) {
+      return res
+        .status(404)
+        .json({ message: "Không tìm thấy sản phẩm trong giỏ hàng." });
+    }
+
+    const cart = await prisma.cart.findUnique({ where: { userId } });
+    if (!cart) {
+      return res.status(404).json({ message: "Không tìm thấy giỏ hàng." });
+    }
+
+    const item = await prisma.cartItem.findFirst({
+      where: { id: itemId, cartId: cart.id },
+    });
+    if (!item) {
+      return res
+        .status(404)
+        .json({ message: "Không tìm thấy sản phẩm trong giỏ hàng." });
+    }
+
+    const product = await prisma.product.findUnique({
+      where: { id: item.productId },
+      include: { variations: true },
+    });
+    if (product) {
+      const variant = product.variations.find(
+        (v) => v.packageName === item.packageName
+      );
+      if (!variant || variant.quantity < quantity) {
+        return res.status(400).json({
+          message: `Sản phẩm ${item.name} không đủ hàng. Còn lại: ${variant?.quantity || 0}`,
+        });
+      }
+    }
+
+    await prisma.cartItem.update({
+      where: { id: item.id },
+      data: { quantity: Number(quantity) },
+    });
+
+    const updated = await reloadCart(cart.id);
+    res.status(200).json({
+      message: "Đã cập nhật số lượng sản phẩm.",
+      cart: serializeCart(updated),
+    });
+  } catch (error) {
+    console.error("Lỗi khi cập nhật giỏ hàng:", error);
+    res.status(500).json({ message: "Không thể cập nhật giỏ hàng." });
+  }
 };
 
 // Xóa sản phẩm khỏi giỏ hàng
 exports.removeFromCart = async (req, res) => {
-    try {
-        const userId = getUserIdOrGuestId(req); // ⭐ Dùng hàm hỗ trợ
-        const { itemId } = req.params;
+  try {
+    const userId = getUserIdOrGuestId(req);
+    const { itemId } = req.params;
 
-        if (!userId) {
-            return res.status(401).json({ message: 'Vui lòng đăng nhập hoặc cung cấp Guest ID để xóa sản phẩm.' });
-        }
-
-        const cart = await Cart.findOne({ user_id: userId });
-        if (!cart) {
-            return res.status(404).json({ message: 'Không tìm thấy giỏ hàng.' });
-        }
-
-        const item = cart.items.id(itemId);
-        if (!item) {
-            return res.status(404).json({ message: 'Không tìm thấy sản phẩm trong giỏ hàng.' });
-        }
-
-        item.deleteOne();
-        await cart.save();
-
-        res.status(200).json({
-            message: 'Đã xóa sản phẩm khỏi giỏ hàng.',
-            cart
-        });
-    } catch (error) {
-        console.error('Lỗi khi xóa sản phẩm khỏi giỏ hàng:', error);
-        res.status(500).json({ message: 'Không thể xóa sản phẩm.' });
+    if (!userId || !isUuid(userId)) {
+      return res.status(401).json({
+        message: "Vui lòng đăng nhập hoặc cung cấp Guest ID để xóa sản phẩm.",
+      });
     }
+
+    if (!isUuid(itemId)) {
+      return res
+        .status(404)
+        .json({ message: "Không tìm thấy sản phẩm trong giỏ hàng." });
+    }
+
+    const cart = await prisma.cart.findUnique({ where: { userId } });
+    if (!cart) {
+      return res.status(404).json({ message: "Không tìm thấy giỏ hàng." });
+    }
+
+    const item = await prisma.cartItem.findFirst({
+      where: { id: itemId, cartId: cart.id },
+    });
+    if (!item) {
+      return res
+        .status(404)
+        .json({ message: "Không tìm thấy sản phẩm trong giỏ hàng." });
+    }
+
+    await prisma.cartItem.delete({ where: { id: item.id } });
+
+    const updated = await reloadCart(cart.id);
+    res.status(200).json({
+      message: "Đã xóa sản phẩm khỏi giỏ hàng.",
+      cart: serializeCart(updated),
+    });
+  } catch (error) {
+    console.error("Lỗi khi xóa sản phẩm khỏi giỏ hàng:", error);
+    res.status(500).json({ message: "Không thể xóa sản phẩm." });
+  }
 };
 
 // Xóa toàn bộ giỏ hàng
 exports.clearCart = async (req, res) => {
-    try {
-        const userId = getUserIdOrGuestId(req); // ⭐ Dùng hàm hỗ trợ
+  try {
+    const userId = getUserIdOrGuestId(req);
 
-        if (!userId) {
-            return res.status(401).json({ message: 'Vui lòng đăng nhập hoặc cung cấp Guest ID để xóa giỏ hàng.' });
-        }
-
-        const cart = await Cart.findOne({ user_id: userId });
-        if (!cart) {
-            return res.status(404).json({ message: 'Không tìm thấy giỏ hàng.' });
-        }
-
-        cart.items = [];
-        await cart.save();
-
-        res.status(200).json({
-            message: 'Đã xóa toàn bộ giỏ hàng.',
-            cart
-        });
-    } catch (error) {
-        console.error('Lỗi khi xóa giỏ hàng:', error);
-        res.status(500).json({ message: 'Không thể xóa giỏ hàng.' });
+    if (!userId || !isUuid(userId)) {
+      return res.status(401).json({
+        message: "Vui lòng đăng nhập hoặc cung cấp Guest ID để xóa giỏ hàng.",
+      });
     }
+
+    const cart = await prisma.cart.findUnique({ where: { userId } });
+    if (!cart) {
+      return res.status(404).json({ message: "Không tìm thấy giỏ hàng." });
+    }
+
+    await prisma.cartItem.deleteMany({ where: { cartId: cart.id } });
+
+    const updated = await reloadCart(cart.id);
+    res.status(200).json({
+      message: "Đã xóa toàn bộ giỏ hàng.",
+      cart: serializeCart(updated),
+    });
+  } catch (error) {
+    console.error("Lỗi khi xóa giỏ hàng:", error);
+    res.status(500).json({ message: "Không thể xóa giỏ hàng." });
+  }
 };

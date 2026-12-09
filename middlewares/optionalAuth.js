@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const { toRequestUser } = require('./authMiddleware');
 
 /**
  * Middleware xác thực tùy chọn (Optional Authentication).
@@ -29,7 +30,7 @@ const optionalAuth = (req, res, next) => {
         const decoded = jwt.verify(token, process.env.JWT_SECRET); 
         
         // Case 2: Token hợp lệ (Logged-in User)
-        req.user = decoded; 
+        req.user = toRequestUser(decoded);
         console.log(`=> Logged-in User: ID ${decoded.userId}`);
         next(); // Cho phép đi tiếp
         

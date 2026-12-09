@@ -1,221 +1,294 @@
-const Product = require("../models/Product");
+const fs = require("fs");
+const jwt = require("jsonwebtoken");
 const cloudinary = require("../utils/cloudinary");
-const fs = require('fs');
-const path = require("path");
-const mongoose = require("mongoose");
-const jwt = require('jsonwebtoken');
-const wishlistService = require('../services/wishlist.service');
-const Comment = require("../models/Comment");
-const Order = require("../models/Order");
+const { prisma } = require("../config/prisma");
+const {
+  serializeProduct,
+  toProductStatus,
+  isUuid,
+} = require("../utils/serialize");
 
-
-// Kiểm tra có dùng Cloudinary không
 const useCloudinary = process.env.USE_CLOUDINARY === "true";
 
-// Lấy đường dẫn URL đúng cho ảnh (local hoặc cloud)
+const PRODUCT_INCLUDE = {
+  images: { orderBy: { sortOrder: "asc" } },
+  variations: { orderBy: { createdAt: "asc" } },
+  descriptionValues: { orderBy: { createdAt: "asc" } },
+};
+
 function getImageUrl(file) {
-  if (useCloudinary) return file.path; 
-  return `/uploads/${file.filename}`;   
+  if (useCloudinary) return file.path;
+  return `/uploads/${file.filename}`;
 }
 
 function deleteTempFiles(files) {
-    if (!useCloudinary) return; 
-
-    const fileList = Array.isArray(files) ? files : [files]; 
-    
-    fileList.forEach(file => {
-        if (file && file.path) {
-            fs.unlink(file.path, (err) => {
-                if (err) console.error("Lỗi khi xoá tệp tạm thời (Cloudinary mode):", err);
-            });
-        }
-    });
+  if (!useCloudinary) return;
+  const fileList = Array.isArray(files) ? files : [files];
+  fileList.forEach((file) => {
+    if (file && file.path) {
+      fs.unlink(file.path, (err) => {
+        if (err) console.error("Lỗi khi xoá tệp tạm thời (Cloudinary mode):", err);
+      });
+    }
+  });
 }
 
-// Lấy public_id từ link Cloudinary để xoá
 function extractPublicId(url) {
   const parts = url.split("/");
   const filename = parts.pop().split(".")[0];
-  const folder = "firestore";
-  return `${folder}/${filename}`;
+  return `firestore/${filename}`;
+}
+
+function statusFromQuantity(quantity, currentStatus) {
+  if (currentStatus === "discontinued" || currentStatus === "deleted") {
+    return currentStatus;
+  }
+  return quantity <= 0 ? "out_of_stock" : "on_sale";
+}
+
+async function resolveCategory(name) {
+  if (!name || !String(name).trim()) {
+    return { categoryId: null, categoryName: null };
+  }
+  const categoryName = String(name).trim();
+  const cat = await prisma.category.findFirst({
+    where: { name: { equals: categoryName, mode: "insensitive" } },
+  });
+  return { categoryId: cat?.id ?? null, categoryName };
+}
+
+async function resolveOrigin(name) {
+  if (name === undefined || name === null) {
+    return { originId: null, originName: null };
+  }
+  const originName = String(name).trim();
+  if (!originName) return { originId: null, originName: "" };
+  const origin = await prisma.origin.findFirst({
+    where: { name: { equals: originName, mode: "insensitive" } },
+  });
+  return { originId: origin?.id ?? null, originName };
+}
+
+async function resolvePackage(packageName) {
+  const name = String(packageName).trim();
+  const pkg = await prisma.package.findFirst({
+    where: { name: { equals: name, mode: "insensitive" } },
+  });
+  return { packageId: pkg?.id ?? null, packageName: name };
+}
+
+async function resolveDescriptionField(fieldName) {
+  const name = String(fieldName).trim();
+  const field = await prisma.descriptionField.findFirst({
+    where: { name: { equals: name, mode: "insensitive" } },
+  });
+  return { descriptionFieldId: field?.id ?? null, fieldName: name };
+}
+
+async function buildVariationCreates(variations) {
+  const creates = [];
+  for (const v of variations) {
+    const resolved = await resolvePackage(v.package);
+    creates.push({ ...resolved, quantity: Number(v.quantity) || 0 });
+  }
+  return creates;
+}
+
+async function buildDescriptionCreates(description) {
+  const creates = [];
+  for (const d of description) {
+    const resolved = await resolveDescriptionField(d.field);
+    creates.push({ ...resolved, value: d.value ?? "" });
+  }
+  return creates;
+}
+
+async function getRatingsForProducts(productIds) {
+  if (!productIds.length) return {};
+  const groups = await prisma.comment.groupBy({
+    by: ["productId"],
+    where: { productId: { in: productIds } },
+    _avg: { rating: true },
+    _count: { _all: true },
+  });
+  return Object.fromEntries(
+    groups.map((g) => [
+      g.productId,
+      {
+        ratingAvg: Number((g._avg.rating || 0).toFixed(1)),
+        ratingCount: g._count._all || 0,
+      },
+    ])
+  );
+}
+
+async function syncStock(productId, preferredStatus) {
+  const vars = await prisma.productVariation.findMany({
+    where: { productId },
+  });
+  const total = vars.reduce((sum, v) => sum + Number(v.quantity || 0), 0);
+  const base =
+    preferredStatus != null
+      ? preferredStatus
+      : (
+          await prisma.product.findUnique({
+            where: { id: productId },
+            select: { status: true },
+          })
+        )?.status;
+  const status = statusFromQuantity(total, base);
+  return prisma.product.update({
+    where: { id: productId },
+    data: { quantity: total, status },
+    include: PRODUCT_INCLUDE,
+  });
+}
+
+function withRatings(product, rating = { ratingAvg: 0, ratingCount: 0 }) {
+  return {
+    ...serializeProduct(product),
+    ratingAvg: rating.ratingAvg ?? 0,
+    ratingCount: rating.ratingCount ?? 0,
+  };
 }
 
 // =======================================================
-// ⭐ HÀM ĐÃ SỬA LỖI TÌM KIẾM THEO 'q' ⭐
+// Search
 // =======================================================
 exports.searchProducts = async (req, res) => {
   try {
-    // Đã sửa: LẤY CẢ 'q' (từ khóa tìm kiếm từ client)
-    const { q, name, category, sort, featured } = req.query; 
-    const filter = { isDeleted: { $ne: true } }; // Lọc bỏ sản phẩm đã xóa
+    const { q, name, category, sort, featured } = req.query;
+    const where = { isDeleted: false };
 
-    // 1. LỌC THEO TỪ KHÓA CHÍNH (q)
     if (q) {
-        // Tìm kiếm không phân biệt chữ hoa/thường trong tên sản phẩm
-        filter.name = { $regex: q, $options: 'i' };
-    } 
-    // Nếu có cả 'name' và 'q', chúng ta ưu tiên 'q' cho tìm kiếm chung.
-    else if (name) {
-        filter.name = { $regex: name, $options: 'i' };
-    }
-    
-    // 2. LỌC THEO DANH MỤC (NẾU CÓ)
-    if (category) filter.category = { $regex: `^${category}$`, $options: 'i' };
-
-    // 3. LỌC THEO SẢN PHẨM NỔI BẬT (NẾU CÓ)
-    if (featured !== undefined && featured !== '') {
-      filter.is_featured = featured === 'true';
+      where.name = { contains: q, mode: "insensitive" };
+    } else if (name) {
+      where.name = { contains: name, mode: "insensitive" };
     }
 
-    // 4. SẮP XẾP
-    let sortOption = { createdAt: -1 };
-    if (sort === "name_asc") sortOption = { name: 1 };
-    if (sort === "name_desc") sortOption = { name: -1 };
-    if (sort === "price_asc") sortOption = { price: 1 };
-    if (sort === "price_desc") sortOption = { price: -1 };
+    if (category) {
+      where.categoryName = { equals: category, mode: "insensitive" };
+    }
 
-    // 5. THỰC HIỆN TRUY VẤN
-    const products = await Product.find(filter)
-      .collation({ locale: 'vi', strength: 1 })
-      .sort(sortOption);
+    if (featured !== undefined && featured !== "") {
+      where.isFeatured = featured === "true";
+    }
 
-    res.json(products);
+    let orderBy = { createdAt: "desc" };
+    if (sort === "name_asc") orderBy = { name: "asc" };
+    if (sort === "name_desc") orderBy = { name: "desc" };
+    if (sort === "price_asc") orderBy = { price: "asc" };
+    if (sort === "price_desc") orderBy = { price: "desc" };
+
+    const products = await prisma.product.findMany({
+      where,
+      orderBy,
+      include: PRODUCT_INCLUDE,
+    });
+
+    res.json(products.map(serializeProduct));
   } catch (err) {
-    console.error('Lỗi khi tìm kiếm:', err);
-    res.status(500).json({ message: 'Lỗi server khi tìm kiếm' });
+    console.error("Lỗi khi tìm kiếm:", err);
+    res.status(500).json({ message: "Lỗi server khi tìm kiếm" });
   }
 };
-// =======================================================
-// PHẦN CÒN LẠI CỦA CONTROLLER (Được giữ nguyên)
-// =======================================================
 
 // Lấy tất cả sản phẩm
 exports.getAllProducts = async (req, res) => {
   try {
-    const filter = { isDeleted: { $ne: true } }; // Lọc bỏ sản phẩm đã xóa
+    const where = { isDeleted: false };
 
-    // Lọc theo 'featured'
-    if (req.query.featured === 'true') {
-      filter.is_featured = true;
+    if (req.query.featured === "true") {
+      where.isFeatured = true;
     }
-
-    // Lọc theo 'category'
     if (req.query.category) {
-      filter.category = { $regex: `^${req.query.category}$`, $options: 'i' }; 
+      where.categoryName = { equals: req.query.category, mode: "insensitive" };
     }
-
-    // Lọc theo 'name' (tìm kiếm theo tên sản phẩm)
     if (req.query.name) {
-      filter.name = { $regex: req.query.name, $options: 'i' }; 
+      where.name = { contains: req.query.name, mode: "insensitive" };
     }
 
-    const products = await Product.aggregate([
-      { $match: filter },
-      { $sort: { createdAt: -1 } },
-      {
-        $lookup: {
-          from: 'comments',
-          let: { pid: '$_id' },
-          pipeline: [
-            { $match: { $expr: { $eq: ['$product_id', '$$pid'] } } },
-            { $group: { _id: null, avg: { $avg: '$rating' }, count: { $sum: 1 } } },
-          ],
-          as: 'ratingDoc'
-        }
-      },
-      { $addFields: { _r: { $first: '$ratingDoc' } } },
-      {
-        $addFields: {
-          ratingAvg: { $round: [{ $ifNull: ['$_r.avg', 0] }, 1] },
-          ratingCount: { $ifNull: ['$_r.count', 0] },
-          // Calculate total quantity from variations
-          totalQuantity: {
-            $reduce: {
-              input: "$variations",
-              initialValue: 0,
-              in: { $add: ["$$value", { $ifNull: ["$$this.quantity", 0] }] }
-            }
-          }
-        }
-      },
-      {
-        $addFields: {
-          // Update status based on total quantity (only if not "Ngừng bán")
-          status: {
-            $cond: {
-              if: { $eq: ["$status", "Ngừng bán"] },
-              then: "$status", // Keep "Ngừng bán" if manually set
-              else: {
-                $cond: {
-                  if: { $lte: ["$totalQuantity", 0] },
-                  then: "Hết hàng",
-                  else: "Đang bán"
-                }
-              }
-            }
-          },
-          // Update quantity field to match totalQuantity
-          quantity: "$totalQuantity"
-        }
-      },
-      { $project: { ratingDoc: 0, _r: 0, totalQuantity: 0 } },
-    ]).collation({ locale: 'vi', strength: 1 });
+    const products = await prisma.product.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      include: PRODUCT_INCLUDE,
+    });
 
     if (products.length === 0) {
-      return res.status(404).json({ message: "Không tìm thấy sản phẩm phù hợp với yêu cầu tìm kiếm." });
+      return res.status(404).json({
+        message: "Không tìm thấy sản phẩm phù hợp với yêu cầu tìm kiếm.",
+      });
     }
 
-    res.json(products); 
+    const ratings = await getRatingsForProducts(products.map((p) => p.id));
+    res.json(
+      products.map((p) =>
+        withRatings(p, ratings[p.id] || { ratingAvg: 0, ratingCount: 0 })
+      )
+    );
   } catch (err) {
     console.error("Lỗi khi lấy danh sách sản phẩm:", err);
     res.status(500).json({ message: "Lỗi server khi lấy sản phẩm" });
   }
 };
 
-
 // Lấy sản phẩm theo ID
 exports.getProductById = async (req, res) => {
   try {
-    const product = await Product.findOne({ _id: req.params.id, isDeleted: { $ne: true } });
-    if (!product) return res.status(404).json({ message: "Không tìm thấy sản phẩm" });
+    const id = req.params.id;
+    if (!isUuid(id)) {
+      return res.status(404).json({ message: "Không tìm thấy sản phẩm" });
+    }
 
-    // Update status based on current stock
-    product.updateStatusBasedOnStock();
-    await product.save();
+    let product = await prisma.product.findFirst({
+      where: { id, isDeleted: false },
+      include: PRODUCT_INCLUDE,
+    });
+    if (!product) {
+      return res.status(404).json({ message: "Không tìm thấy sản phẩm" });
+    }
 
-    // Tính rating cho sản phẩm
-    const agg = await Comment.aggregate([
-      { $match: { product_id: new mongoose.Types.ObjectId(product._id) } },
-      { $group: { _id: null, avg: { $avg: '$rating' }, count: { $sum: 1 } } },
-    ]);
-    const ratingAvg = Number((agg[0]?.avg || 0).toFixed(1));
-    const ratingCount = agg[0]?.count || 0;
+    product = await syncStock(product.id, product.status);
 
-    // Kiểm tra isFavorite (như cũ)
+    const ratingAgg = await prisma.comment.aggregate({
+      where: { productId: product.id },
+      _avg: { rating: true },
+      _count: { _all: true },
+    });
+    const ratingAvg = Number((ratingAgg._avg.rating || 0).toFixed(1));
+    const ratingCount = ratingAgg._count._all || 0;
+
     let isFavorite = false;
     try {
       const authHeader = req.headers.authorization;
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        const token = authHeader.split(' ')[1];
+      if (authHeader && authHeader.startsWith("Bearer ")) {
+        const token = authHeader.split(" ")[1];
         const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        if (decoded?.userId) {
-          isFavorite = await wishlistService.isInWishlist(decoded.userId, product._id);
+        if (decoded?.userId && isUuid(decoded.userId)) {
+          const fav = await prisma.wishlistItem.findFirst({
+            where: {
+              productId: product.id,
+              wishlist: { userId: decoded.userId },
+            },
+          });
+          isFavorite = !!fav;
         }
       }
     } catch (_) {
       isFavorite = false;
     }
 
-    //  Kiểm tra sản phẩm có đơn hàng nào chưa
-    const hasOrder = await Order.exists({ "items.product_id": product._id });
+    const hasOrder = await prisma.orderItem.findFirst({
+      where: { productId: product.id },
+      select: { id: true },
+    });
 
-    // Trả về kèm rating, isFavorite và hasOrders
     return res.json({
-      ...product.toObject(),
+      ...serializeProduct(product),
       ratingAvg,
       ratingCount,
       isFavorite,
-      hasOrders: !!hasOrder, 
+      hasOrders: !!hasOrder,
     });
   } catch (err) {
     console.error("Lỗi khi lấy sản phẩm:", err);
@@ -231,32 +304,36 @@ exports.createProduct = async (req, res) => {
     import_price,
     category,
     origin,
-    status = "Đang bán",
     description,
     variations: variationsRaw,
   } = req.body;
 
   let imageFile = req.files?.image?.[0];
   let extraImgFiles = req.files?.images || [];
-  
-  try {
 
-    if (!name || !category)
+  try {
+    if (!name || !category) {
       return res.status(400).json({ message: "Tên và danh mục là bắt buộc." });
+    }
 
     const priceNum = Number(price);
-    if (!price || isNaN(priceNum) || priceNum <= 0)
+    if (!price || isNaN(priceNum) || priceNum <= 0) {
       return res.status(400).json({ message: "Giá phải là số dương." });
+    }
 
     const importPriceNum = Number(import_price);
-    if (!import_price || isNaN(importPriceNum) || importPriceNum <= 0)
+    if (!import_price || isNaN(importPriceNum) || importPriceNum <= 0) {
       return res.status(400).json({ message: "Giá nhập phải là số dương." });
+    }
 
     let parsedDescription = [];
     if (description) {
       try {
-        parsedDescription = JSON.parse(description);
-        const ok = Array.isArray(parsedDescription) && parsedDescription.every(d => d.field && d.value);
+        parsedDescription =
+          typeof description === "string" ? JSON.parse(description) : description;
+        const ok =
+          Array.isArray(parsedDescription) &&
+          parsedDescription.every((d) => d.field && d.value);
         if (!ok) throw new Error();
       } catch {
         return res.status(400).json({ message: "Trường description không hợp lệ." });
@@ -266,55 +343,76 @@ exports.createProduct = async (req, res) => {
     let variations = [];
     if (variationsRaw) {
       try {
-        variations = JSON.parse(variationsRaw);
-        const ok = Array.isArray(variations) && variations.every(v => v.package && !isNaN(v.quantity));
+        variations =
+          typeof variationsRaw === "string"
+            ? JSON.parse(variationsRaw)
+            : variationsRaw;
+        const ok =
+          Array.isArray(variations) &&
+          variations.every((v) => v.package && !isNaN(v.quantity));
         if (!ok) throw new Error();
       } catch {
         return res.status(400).json({ message: "Trường variations không hợp lệ." });
       }
     }
 
-    const totalQuantity = variations.reduce((sum, v) => sum + Number(v.quantity), 0);
-    let statusValue = req.body.status || "Đang bán"; 
-
-    if (statusValue !== "Ngừng bán") {
-      if (totalQuantity <= 0) {
-        statusValue = "Hết hàng";
-      } else {
-        statusValue = "Đang bán";
-      }
+    const totalQuantity = variations.reduce(
+      (sum, v) => sum + Number(v.quantity),
+      0
+    );
+    let statusValue = req.body.status || "Đang bán";
+    if (statusValue !== "Ngừng bán" && toProductStatus(statusValue) !== "discontinued") {
+      statusValue = totalQuantity <= 0 ? "Hết hàng" : "Đang bán";
     }
 
+    const bodyImageUrl =
+      typeof req.body.image === "string" && req.body.image.trim()
+        ? req.body.image.trim()
+        : null;
 
-    if (!imageFile)
+    if (!imageFile && !bodyImageUrl) {
       return res.status(400).json({ message: "Phải có ảnh đại diện (image)." });
+    }
 
-    const imageURL = getImageUrl(imageFile);
+    const imageURL = imageFile ? getImageUrl(imageFile) : bodyImageUrl;
 
-    if (extraImgFiles.length > 6)
+    if (extraImgFiles.length > 6) {
       return res.status(400).json({ message: "Tối đa 6 ảnh bổ sung." });
+    }
 
-    const images = extraImgFiles.map(file => getImageUrl(file));
+    const images = extraImgFiles.map((file) => getImageUrl(file));
+    const { categoryId, categoryName } = await resolveCategory(category);
+    const { originId, originName } = await resolveOrigin(origin ?? "");
+    const variationCreates = await buildVariationCreates(variations);
+    const descriptionCreates = await buildDescriptionCreates(parsedDescription);
 
-    const product = await Product.create({
-      name: name.trim(),
-      image: imageURL,
-      images,
-      description: parsedDescription,
-      price: priceNum,
-      import_price: importPriceNum,
-      quantity: totalQuantity,
-      category: category.trim(),
-      origin: origin?.trim() || "",
-      variations,
-      status: statusValue.trim(), 
-      is_featured: req.body.is_featured === 'true' || req.body.is_featured === true,
+    const product = await prisma.product.create({
+      data: {
+        name: name.trim(),
+        image: imageURL,
+        price: priceNum,
+        importPrice: importPriceNum,
+        quantity: totalQuantity,
+        categoryId,
+        categoryName,
+        originId,
+        originName,
+        status: toProductStatus(statusValue),
+        isFeatured:
+          req.body.is_featured === "true" || req.body.is_featured === true,
+        images: {
+          create: images.map((url, i) => ({ url, sortOrder: i })),
+        },
+        variations: { create: variationCreates },
+        descriptionValues: { create: descriptionCreates },
+      },
+      include: PRODUCT_INCLUDE,
     });
 
-    res.status(201).json(product);
+    res.status(201).json(serializeProduct(product));
   } catch (err) {
-    console.error("Lỗi khi tạo sản phẩm:", err); 
-    res.status(500).json({ message: `Không thể tạo sản phẩm: ${err.message}` }); 
+    console.error("Lỗi khi tạo sản phẩm:", err);
+    res.status(500).json({ message: `Không thể tạo sản phẩm: ${err.message}` });
   } finally {
     deleteTempFiles(imageFile);
     deleteTempFiles(extraImgFiles);
@@ -327,26 +425,56 @@ exports.updateProduct = async (req, res) => {
     image: req.files?.image?.[0],
     images: req.files?.images || [],
   };
-  let product = null;
 
   try {
-    const updateData = {};
+    const id = req.params.id;
+    if (!isUuid(id)) {
+      return res.status(404).json({ message: "Sản phẩm không tồn tại." });
+    }
 
-    // Update basic fields
-    if (req.body.name) updateData.name = req.body.name;
+    const product = await prisma.product.findUnique({
+      where: { id },
+      include: PRODUCT_INCLUDE,
+    });
+    if (!product) {
+      return res.status(404).json({ message: "Sản phẩm không tồn tại." });
+    }
+
+    const data = {};
+    let replaceVariations = null;
+    let replaceDescriptions = null;
+    let nextQuantity;
+
+    if (req.body.name) data.name = req.body.name;
+
     if (req.body.price) {
       const priceNum = Number(req.body.price);
       if (isNaN(priceNum) || priceNum <= 0) {
         return res.status(400).json({ message: "Giá phải là số dương." });
       }
-      updateData.price = priceNum;
+      data.price = priceNum;
     }
-    if (req.body.category) updateData.category = req.body.category;
-    if (req.body.origin !== undefined) updateData.origin = req.body.origin;
-    if (req.body.status) updateData.status = req.body.status;
+
+    if (req.body.category) {
+      const resolved = await resolveCategory(req.body.category);
+      data.categoryId = resolved.categoryId;
+      data.categoryName = resolved.categoryName;
+    }
+
+    if (req.body.origin !== undefined) {
+      const resolved = await resolveOrigin(req.body.origin);
+      data.originId = resolved.originId;
+      data.originName = resolved.originName;
+    }
+
+    let nextStatus = product.status;
+    if (req.body.status) {
+      nextStatus = toProductStatus(req.body.status);
+      data.status = nextStatus;
+    }
 
     if (typeof req.body.is_featured !== "undefined") {
-      updateData.is_featured =
+      data.isFeatured =
         req.body.is_featured === "true" || req.body.is_featured === true;
     }
 
@@ -355,15 +483,19 @@ exports.updateProduct = async (req, res) => {
       if (!importPriceNum || isNaN(importPriceNum) || importPriceNum <= 0) {
         return res.status(400).json({ message: "Giá nhập phải là số dương." });
       }
-      updateData.import_price = importPriceNum;
+      data.importPrice = importPriceNum;
     }
 
     if (req.body.description) {
       try {
-        updateData.description = JSON.parse(req.body.description);
-        if (!Array.isArray(updateData.description)) {
+        const parsed =
+          typeof req.body.description === "string"
+            ? JSON.parse(req.body.description)
+            : req.body.description;
+        if (!Array.isArray(parsed)) {
           return res.status(400).json({ message: "Mô tả phải là mảng." });
         }
+        replaceDescriptions = await buildDescriptionCreates(parsed);
       } catch {
         return res.status(400).json({ message: "Mô tả không hợp lệ." });
       }
@@ -371,7 +503,10 @@ exports.updateProduct = async (req, res) => {
 
     if (req.body.variations) {
       try {
-        const parsedVariations = JSON.parse(req.body.variations);
+        const parsedVariations =
+          typeof req.body.variations === "string"
+            ? JSON.parse(req.body.variations)
+            : req.body.variations;
         if (!Array.isArray(parsedVariations)) {
           return res.status(400).json({ message: "Variations phải là mảng." });
         }
@@ -380,51 +515,41 @@ exports.updateProduct = async (req, res) => {
             return res.status(400).json({ message: "Variation thiếu thông tin." });
           }
         }
-        updateData.variations = parsedVariations;
-        updateData.quantity = parsedVariations.reduce(
+        replaceVariations = await buildVariationCreates(parsedVariations);
+        nextQuantity = parsedVariations.reduce(
           (sum, v) => sum + Number(v.quantity || 0),
           0
         );
+        data.quantity = nextQuantity;
       } catch {
         return res.status(400).json({ message: "Variations không hợp lệ." });
       }
     }
 
-    if (typeof updateData.quantity !== "undefined") {
-      if (updateData.status !== "Ngừng bán") {
-        if (updateData.quantity <= 0) {
-          updateData.status = "Hết hàng";
-        } else {
-          updateData.status = "Đang bán";
-        }
+    if (typeof nextQuantity !== "undefined") {
+      if (nextStatus !== "discontinued") {
+        data.status = statusFromQuantity(nextQuantity, nextStatus);
       }
     }
 
-    product = await Product.findById(req.params.id);
-    if (!product) return res.status(404).json({ message: "Sản phẩm không tồn tại." });
-
-    // Note: We allow updates even if product has orders
-    // The frontend can show warnings, but backend allows all updates
-
     if (files.image) {
       const newImage = getImageUrl(files.image);
-      updateData.image = newImage;
-
+      data.image = newImage;
       if (useCloudinary && product.image?.includes("res.cloudinary.com")) {
         try {
-          const publicId = extractPublicId(product.image);
-          await cloudinary.uploader.destroy(publicId);
+          await cloudinary.uploader.destroy(extractPublicId(product.image));
         } catch (err) {
           console.error("Không thể xoá ảnh đại diện cũ:", err.message);
         }
       }
     } else if (req.body.imageMode === "keep") {
-      updateData.image = product.image;
+      data.image = product.image;
     } else {
-      updateData.image = "";
+      data.image = "";
     }
 
-    let updatedImages = product.images || [];
+    const existingUrls = (product.images || []).map((img) => img.url);
+    let updatedImages = [...existingUrls];
 
     if (req.body.imagesToRemove) {
       let imagesToRemove = [];
@@ -434,15 +559,12 @@ exports.updateProduct = async (req, res) => {
         return res.status(400).json({ message: "imagesToRemove không hợp lệ." });
       }
 
-      updatedImages = updatedImages.filter(
-        (img) => !imagesToRemove.includes(img)
-      );
+      updatedImages = updatedImages.filter((img) => !imagesToRemove.includes(img));
 
       if (useCloudinary) {
         for (const imgUrl of imagesToRemove) {
           try {
-            const publicId = extractPublicId(imgUrl);
-            await cloudinary.uploader.destroy(publicId);
+            await cloudinary.uploader.destroy(extractPublicId(imgUrl));
           } catch (err) {
             console.error("Không thể xoá ảnh:", err.message);
           }
@@ -458,13 +580,54 @@ exports.updateProduct = async (req, res) => {
         updatedImages = newImages;
       }
     }
-    updateData.images = updatedImages;
 
-    const updated = await Product.findByIdAndUpdate(req.params.id, updateData, {
-      new: true,
+    const imagesChanged =
+      !!req.body.imagesToRemove ||
+      files.images.length > 0 ||
+      req.body.imagesMode;
+
+    const updated = await prisma.$transaction(async (tx) => {
+      if (imagesChanged) {
+        await tx.productImage.deleteMany({ where: { productId: id } });
+        if (updatedImages.length) {
+          await tx.productImage.createMany({
+            data: updatedImages.map((url, i) => ({
+              productId: id,
+              url,
+              sortOrder: i,
+            })),
+          });
+        }
+      }
+
+      if (replaceVariations) {
+        await tx.productVariation.deleteMany({ where: { productId: id } });
+        if (replaceVariations.length) {
+          await tx.productVariation.createMany({
+            data: replaceVariations.map((v) => ({ ...v, productId: id })),
+          });
+        }
+      }
+
+      if (replaceDescriptions) {
+        await tx.productDescriptionValue.deleteMany({
+          where: { productId: id },
+        });
+        if (replaceDescriptions.length) {
+          await tx.productDescriptionValue.createMany({
+            data: replaceDescriptions.map((d) => ({ ...d, productId: id })),
+          });
+        }
+      }
+
+      return tx.product.update({
+        where: { id },
+        data,
+        include: PRODUCT_INCLUDE,
+      });
     });
 
-    res.json(updated);
+    res.json(serializeProduct(updated));
   } catch (err) {
     console.error("Lỗi cập nhật sản phẩm:", err);
     res.status(500).json({ message: "Không thể cập nhật sản phẩm." });
@@ -474,18 +637,28 @@ exports.updateProduct = async (req, res) => {
   }
 };
 
-// Xoá sản phẩm (soft delete - chỉ đánh dấu, không xóa thật)
+// Soft delete
 exports.deleteProduct = async (req, res) => {
   try {
-    const product = await Product.findById(req.params.id);
-    if (!product) return res.status(404).json({ message: "Sản phẩm không tồn tại." });
-    
-    // Soft delete: đánh dấu isDeleted = true và status = "Đã xóa"
-    product.isDeleted = true;
-    product.deletedAt = new Date();
-    product.status = "Đã xóa";
-    await product.save();
-    
+    const id = req.params.id;
+    if (!isUuid(id)) {
+      return res.status(404).json({ message: "Sản phẩm không tồn tại." });
+    }
+
+    const product = await prisma.product.findUnique({ where: { id } });
+    if (!product) {
+      return res.status(404).json({ message: "Sản phẩm không tồn tại." });
+    }
+
+    await prisma.product.update({
+      where: { id },
+      data: {
+        isDeleted: true,
+        deletedAt: new Date(),
+        status: "deleted",
+      },
+    });
+
     res.json({ message: "Đã xoá sản phẩm" });
   } catch (err) {
     console.error("Lỗi khi xoá sản phẩm:", err);
@@ -493,13 +666,23 @@ exports.deleteProduct = async (req, res) => {
   }
 };
 
-// Lấy sản phẩm theo ID (bao gồm cả sản phẩm đã xóa - dùng cho app xem lịch sử đơn hàng)
+// Include deleted (order history)
 exports.getProductByIdIncludeDeleted = async (req, res) => {
   try {
-    const product = await Product.findById(req.params.id);
-    if (!product) return res.status(404).json({ message: "Không tìm thấy sản phẩm" });
-    
-    res.json(product);
+    const id = req.params.id;
+    if (!isUuid(id)) {
+      return res.status(404).json({ message: "Không tìm thấy sản phẩm" });
+    }
+
+    const product = await prisma.product.findUnique({
+      where: { id },
+      include: PRODUCT_INCLUDE,
+    });
+    if (!product) {
+      return res.status(404).json({ message: "Không tìm thấy sản phẩm" });
+    }
+
+    res.json(serializeProduct(product));
   } catch (err) {
     console.error("Lỗi khi lấy sản phẩm:", err);
     res.status(500).json({ message: "Lỗi server khi lấy sản phẩm" });
@@ -509,35 +692,52 @@ exports.getProductByIdIncludeDeleted = async (req, res) => {
 exports.toggleFeatured = async (req, res) => {
   const { id } = req.params;
 
-  if (!mongoose.Types.ObjectId.isValid(id)) {
+  if (!isUuid(id)) {
     return res.status(400).json({ message: "ID sản phẩm không hợp lệ." });
   }
 
   try {
-    const product = await Product.findById(id);
-    if (!product) return res.status(404).json({ message: "Không tìm thấy sản phẩm." });
+    const product = await prisma.product.findUnique({ where: { id } });
+    if (!product) {
+      return res.status(404).json({ message: "Không tìm thấy sản phẩm." });
+    }
 
-    product.is_featured = !product.is_featured;
-    await product.save();
+    const updated = await prisma.product.update({
+      where: { id },
+      data: { isFeatured: !product.isFeatured },
+    });
 
-    res.json({ message: "Cập nhật trạng thái nổi bật thành công.", is_featured: product.is_featured });
+    res.json({
+      message: "Cập nhật trạng thái nổi bật thành công.",
+      is_featured: updated.isFeatured,
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: "Lỗi server." });
   }
 };
-// Lấy sản phẩm liên quan theo category (loại trừ sản phẩm hiện tại)
+
 exports.getRelatedProductsByCategory = async (req, res) => {
   const { category, exclude } = req.query;
 
   try {
-    const products = await Product.find({
-      category,
-      _id: { $ne: exclude },
-      isDeleted: { $ne: true }, // Lọc bỏ sản phẩm đã xóa
-    }).limit(8);
+    const where = {
+      isDeleted: false,
+      categoryName: category
+        ? { equals: category, mode: "insensitive" }
+        : undefined,
+    };
+    if (exclude && isUuid(exclude)) {
+      where.id = { not: exclude };
+    }
 
-    res.json(products);
+    const products = await prisma.product.findMany({
+      where,
+      take: 8,
+      include: PRODUCT_INCLUDE,
+    });
+
+    res.json(products.map(serializeProduct));
   } catch (error) {
     res.status(500).json({ message: "Lỗi khi lấy sản phẩm liên quan" });
   }
@@ -547,44 +747,67 @@ exports.getRelatedProductsByCategory = async (req, res) => {
 exports.restockProduct = async (req, res) => {
   try {
     const { id } = req.params;
+    if (!isUuid(id)) {
+      return res.status(404).json({ message: "Sản phẩm không tồn tại." });
+    }
 
-    const { items, quantity, allowNew = false, import_price } = req.body;  
+    const { items, quantity, allowNew = false, import_price } = req.body;
 
-    const product = await Product.findById(id);
-    if (!product) return res.status(404).json({ message: "Sản phẩm không tồn tại." });
+    const product = await prisma.product.findUnique({
+      where: { id },
+      include: PRODUCT_INCLUDE,
+    });
+    if (!product) {
+      return res.status(404).json({ message: "Sản phẩm không tồn tại." });
+    }
 
-    if (import_price !== undefined) { 
+    const data = {};
+    if (import_price !== undefined) {
       const newImportPrice = Number(import_price);
       if (!isNaN(newImportPrice) && newImportPrice > 0) {
-        product.import_price = newImportPrice;
+        data.importPrice = newImportPrice;
       } else {
         return res.status(400).json({ message: "Giá nhập phải là số dương." });
       }
     }
 
-    const hasVariations = Array.isArray(product.variations) && product.variations.length > 0;
+    const hasVariations =
+      Array.isArray(product.variations) && product.variations.length > 0;
 
     if (hasVariations) {
       if (!Array.isArray(items) || items.length === 0) {
         return res.status(400).json({
-          message: "Sản phẩm có biến thể. Hãy gửi 'items: [{package,quantity}]' để nhập hàng."
+          message:
+            "Sản phẩm có biến thể. Hãy gửi 'items: [{package,quantity}]' để nhập hàng.",
         });
       }
 
       for (const it of items) {
         const addQty = Number(it.quantity);
         if (!it.package || !Number.isFinite(addQty) || addQty <= 0) {
-          return res.status(400).json({ message: "Mỗi item cần package và quantity > 0." });
+          return res
+            .status(400)
+            .json({ message: "Mỗi item cần package và quantity > 0." });
         }
 
-        const idx = product.variations.findIndex((v) => v.package === it.package);
+        const existing = product.variations.find(
+          (v) =>
+            v.packageName.toLowerCase() === String(it.package).trim().toLowerCase()
+        );
 
-        if (idx >= 0) {
-          product.variations[idx].quantity += addQty;
+        if (existing) {
+          await prisma.productVariation.update({
+            where: { id: existing.id },
+            data: { quantity: existing.quantity + addQty },
+          });
         } else if (allowNew) {
-          product.variations.push({
-            package: it.package,
-            quantity: addQty,
+          const resolved = await resolvePackage(it.package);
+          await prisma.productVariation.create({
+            data: {
+              productId: id,
+              ...resolved,
+              quantity: addQty,
+            },
           });
         } else {
           return res.status(400).json({
@@ -592,70 +815,66 @@ exports.restockProduct = async (req, res) => {
           });
         }
       }
-
-      // Quantity will be updated by updateStatusBasedOnStock
     } else {
       const addQty = Number(quantity);
       if (!Number.isFinite(addQty) || addQty <= 0) {
         return res.status(400).json({
-          message: "Truyền 'quantity' là số dương để nhập hàng cho sản phẩm không có biến thể."
+          message:
+            "Truyền 'quantity' là số dương để nhập hàng cho sản phẩm không có biến thể.",
         });
       }
-      product.quantity = Number(product.quantity || 0) + addQty;
+      data.quantity = Number(product.quantity || 0) + addQty;
+      if (product.status !== "discontinued") {
+        data.status = statusFromQuantity(data.quantity, product.status);
+      }
     }
 
-    // Update status based on current stock (automatically handles variations)
-    product.updateStatusBasedOnStock();
+    if (Object.keys(data).length) {
+      await prisma.product.update({ where: { id }, data });
+    }
 
-    await product.save();
-    return res.json(product);
+    // Trigger syncs qty/status when variations change; re-read after sync
+    const refreshed = hasVariations
+      ? await syncStock(id, product.status)
+      : await prisma.product.findUnique({
+          where: { id },
+          include: PRODUCT_INCLUDE,
+        });
+
+    return res.json(serializeProduct(refreshed));
   } catch (err) {
     console.error("Lỗi nhập hàng:", err);
     return res.status(500).json({ message: "Không thể nhập hàng." });
   }
 };
 
-// Lấy sản phẩm mới nhất
 exports.getNewestProducts = async (req, res) => {
   try {
     const { limit = 5, category } = req.query;
-    
-    const filter = { isDeleted: { $ne: true } }; // Lọc bỏ sản phẩm đã xóa
-    
-    if (category) {
-      filter.category = { $regex: `^${category}$`, $options: 'i' };
-    }
-    
-    filter.status = "Đang bán";
-    
-    const products = await Product.aggregate([
-      { $match: filter },
-      { $sort: { createdAt: -1 } },
-      { $limit: parseInt(limit) },
-      {
-        $lookup: {
-          from: 'comments',
-          let: { pid: '$_id' },
-          pipeline: [
-            { $match: { $expr: { $eq: ['$product_id', '$$pid'] } } },
-            { $group: { _id: null, avg: { $avg: '$rating' }, count: { $sum: 1 } } },
-          ],
-          as: 'ratingDoc'
-        }
-      },
-      { $addFields: { _r: { $first: '$ratingDoc' } } },
-      {
-        $addFields: {
-          ratingAvg: { $round: [{ $ifNull: ['$_r.avg', 0] }, 1] },
-          ratingCount: { $ifNull: ['$_r.count', 0] },
-        }
-      },
-      { $project: { ratingDoc: 0, _r: 0 } },
-    ]).collation({ locale: 'vi', strength: 1 });
+    const where = {
+      isDeleted: false,
+      status: "on_sale",
+    };
 
-    res.json(products);
+    if (category) {
+      where.categoryName = { equals: category, mode: "insensitive" };
+    }
+
+    const products = await prisma.product.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      take: parseInt(limit, 10) || 5,
+      include: PRODUCT_INCLUDE,
+    });
+
+    const ratings = await getRatingsForProducts(products.map((p) => p.id));
+    res.json(
+      products.map((p) =>
+        withRatings(p, ratings[p.id] || { ratingAvg: 0, ratingCount: 0 })
+      )
+    );
   } catch (error) {
-    console.error('Lỗi khi lấy sản phẩm mới nhất:', error);
+    console.error("Lỗi khi lấy sản phẩm mới nhất:", error);
     res.status(500).json({ message: "Lỗi khi lấy sản phẩm mới nhất" });
   }
 };

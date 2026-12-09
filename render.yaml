@@ -1,0 +1,26 @@
+# Render Blueprint — always-on web service for Express API
+# https://dashboard.render.com → New → Blueprint
+# Set env: DATABASE_URL, JWT_SECRET (from Neon + local .env)
+
+services:
+  - type: web
+    name: md08-firestore-api
+    runtime: node
+    plan: starter
+    region: singapore
+    buildCommand: npm ci && npx prisma generate
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "5001"
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: SERVER_URL
+        sync: false

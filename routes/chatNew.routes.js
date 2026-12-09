@@ -3,6 +3,7 @@ const router = express.Router();
 const authMiddleware = require('../middlewares/authMiddleware');
 const authAdminOrStaff = require('../middlewares/authAdminOrStaff');
 const ChatController = require('../controllers/chatNew.controller');
+const { chatMessageLimiter } = require('../middlewares/rateLimit');
 
 // All chat routes require authentication
 router.use(authMiddleware);
@@ -18,7 +19,7 @@ router.post('/bot/sessions', ChatController.createBotChatSession);
 router.get('/bot/sessions/:sessionId', ChatController.getChatHistory);
 
 // Send a message to bot chat
-router.post('/bot/sessions/:sessionId/messages', ChatController.sendBotMessage);
+router.post('/bot/sessions/:sessionId/messages', chatMessageLimiter, ChatController.sendBotMessage);
 
 // Close bot chat session
 router.patch('/bot/sessions/:sessionId/close', ChatController.closeChatSession);
@@ -34,7 +35,7 @@ router.post('/admin/sessions', ChatController.createAdminChatSession);
 router.get('/admin/sessions/:sessionId', ChatController.getChatHistory);
 
 // Send a message to admin chat
-router.post('/admin/sessions/:sessionId/messages', ChatController.sendAdminMessage);
+router.post('/admin/sessions/:sessionId/messages', chatMessageLimiter, ChatController.sendAdminMessage);
 
 // Close admin chat session
 router.patch('/admin/sessions/:sessionId/close', ChatController.closeChatSession);
@@ -73,7 +74,7 @@ router.get('/user/sessions', ChatController.getUserChatSessions);
 // ========================================
 
 // Get chat statistics
-router.get('/statistics', ChatController.getChatStatistics);
+router.get('/statistics', authAdminOrStaff, ChatController.getChatStatistics);
 
 // ========================================
 // LEGACY ROUTES (for backward compatibility)
@@ -82,7 +83,7 @@ router.get('/statistics', ChatController.getChatStatistics);
 // These routes maintain compatibility with existing code
 router.post('/sessions', ChatController.createBotChatSession);
 router.get('/sessions/:sessionId', ChatController.getChatHistory);
-router.post('/sessions/:sessionId/messages', ChatController.sendBotMessage);
+router.post('/sessions/:sessionId/messages', chatMessageLimiter, ChatController.sendBotMessage);
 router.patch('/sessions/:sessionId/close', ChatController.closeChatSession);
 
 // Legacy admin routes

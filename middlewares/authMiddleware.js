@@ -1,47 +1,50 @@
 const jwt = require('jsonwebtoken');
 
+/** Builds req.user from a verified token. Guest tokens come from phone-only login (no password, no OTP). */
+function toRequestUser(decoded) {
+  const isGuest = decoded.scope === 'guest';
+  return {
+    id: decoded.userId,
+    userId: decoded.userId,
+    role: decoded.role,
+    isGuest,
+    // Guests only see orders placed after this moment (token issue time).
+    guestSince: isGuest ? new Date((decoded.iat || 0) * 1000) : null,
+    // True when this guest login created the account, so there is no earlier data to protect.
+    freshAccount: isGuest && decoded.fresh === true,
+  };
+}
+
+function requireAuth({ allowGuest }) {
+  return (req, res, next) => {
+    const authHeader = req.headers.authorization;
+
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return res.status(401).json({ message: "Vui lòng đăng nhập để tiếp tục." });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(authHeader.split(" ")[1], process.env.JWT_SECRET);
+    } catch (err) {
+      return res.status(403).json({ message: "Token không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại." });
+    }
+
+    req.user = toRequestUser(decoded);
+    if (req.user.isGuest && !allowGuest) {
+      return res.status(403).json({
+        code: "GUEST_NOT_ALLOWED",
+        message: "Vui lòng đăng nhập bằng mật khẩu để dùng chức năng này.",
+      });
+    }
+    next();
+  };
+}
+
 /**
- * Middleware xác thực tùy chọn (Optional Authentication Middleware).
- *
- * - Nếu token hợp lệ: Đính kèm thông tin người dùng (req.user).
- * - Nếu không có token (Guest User): Bỏ qua, gọi next(), req.user = null.
- * - Nếu có token nhưng không hợp lệ/hết hạn: Trả về lỗi 403.
+ * Required authentication: rejects requests without a valid Bearer token, and rejects guest tokens.
+ * Use `.allowGuest` on routes a phone-only guest may call; use optionalAuth for routes that also serve anonymous users.
  */
-module.exports = (req, res, next) => {
-  const authHeader = req.headers.authorization;
-
-  // --- BƯỚC 1: Xử lý trường hợp KHÔNG CÓ TOKEN (KHÁCH VÃNG LAI) ---
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    // Không có token -> Đây là khách vãng lai (Guest User).
-    // Chúng ta không chặn request, chỉ cần đảm bảo req.user KHÔNG được thiết lập.
-    // console.log(`ℹ️ AUTH OPTIONAL: Guest User accessing route: ${req.originalUrl}`);
-    req.user = null; 
-    return next(); // Cho phép request đi tiếp
-  }
-
-  // --- BƯỚC 2: Xử lý trường hợp CÓ TOKEN ---
-  const token = authHeader.split(" ")[1];
-
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-
-    // Token hợp lệ: Đính kèm thông tin người dùng
-    req.user = {
-      id: decoded.userId,
-      userId: decoded.userId,
-      role: decoded.role,
-    };
-    
-    // Log thành công (Tùy chọn)
-    // if (req.originalUrl.includes('wishlists')) {
-    //      console.log(`✅ AUTH SUCCESS: User ${req.user.userId} authenticated for route: ${req.originalUrl}`);
-    // }
-
-    next(); // Cho phép request đi tiếp
-  } catch (err) {
-    // --- BƯỚC 3: Xử lý trường hợp CÓ TOKEN nhưng KHÔNG HỢP LỆ/HẾT HẠN ---
-    console.error(`❌ AUTH FAILED (403): Invalid token for route: ${req.originalUrl}. Error: ${err.message}`);
-    // Khác với Guest User, request có token lỗi phải bị chặn.
-    return res.status(403).json({ message: "Token không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại." });
-  }
-};
+module.exports = requireAuth({ allowGuest: false });
+module.exports.allowGuest = requireAuth({ allowGuest: true });
+module.exports.toRequestUser = toRequestUser;
