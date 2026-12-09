@@ -155,15 +155,38 @@ exports.getProductStatistics = async (req, res) => {
   }
 };
 
+// Shop operates in Vietnam (UTC+7). Day boundaries and buckets must use this
+// timezone, not the server's (Fly.io runs in UTC).
+const VN_TZ = 'Asia/Ho_Chi_Minh';
+const VN_OFFSET = '+07:00';
+const vnDateFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: VN_TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
+
+const isYmd = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+const vnDayStart = (ymd) => new Date(`${ymd}T00:00:00${VN_OFFSET}`);
+const vnDayEnd = (ymd) => new Date(`${ymd}T23:59:59.999${VN_OFFSET}`);
+const vnDayKey = (date) => vnDateFormatter.format(new Date(date)); // YYYY-MM-DD in VN time
+const vnToday = () => vnDayKey(new Date());
+
+function enumerateDays(fromYmd, toYmd, maxDays = 366) {
+  const out = [];
+  const cur = new Date(`${fromYmd}T00:00:00Z`);
+  const end = new Date(`${toYmd}T00:00:00Z`);
+  while (cur <= end && out.length < maxDays) {
+    out.push(cur.toISOString().slice(0, 10));
+    cur.setUTCDate(cur.getUTCDate() + 1);
+  }
+  return out;
+}
+
 exports.getOrderStatistics = async (req, res) => {
   try {
     const { from, to, limit = 5, groupBy = 'day' } = req.query;
 
     const dateFilter = {};
-    if (from || to) {
+    if (isYmd(from) || isYmd(to)) {
       dateFilter.createdAt = {};
-      if (from) dateFilter.createdAt.gte = new Date(from);
-      if (to) dateFilter.createdAt.lte = new Date(to);
+      if (isYmd(from)) dateFilter.createdAt.gte = vnDayStart(from);
+      if (isYmd(to)) dateFilter.createdAt.lte = vnDayEnd(to);
     }
 
     const [totalOrders, pendingOrders, confirmedOrders, deliveredOrders] = await Promise.all([
@@ -194,8 +217,7 @@ exports.getOrderStatistics = async (req, res) => {
 
     const totalProfit = totalRevenue - totalCost;
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+    const todayStart = vnDayStart(vnToday());
     const todayOrders = await prisma.order.findMany({
       where: {
         status: 'delivered',
@@ -253,9 +275,9 @@ exports.getOrderStatistics = async (req, res) => {
       };
     });
 
-    let targetYear = new Date().getFullYear();
-    if (from) targetYear = new Date(from).getFullYear();
-    else if (to) targetYear = new Date(to).getFullYear();
+    let targetYear = Number(vnToday().slice(0, 4));
+    if (isYmd(from)) targetYear = Number(from.slice(0, 4));
+    else if (isYmd(to)) targetYear = Number(to.slice(0, 4));
 
     const trendOrders = await prisma.order.findMany({
       where: { ...dateFilter, status: 'delivered' },
@@ -268,12 +290,8 @@ exports.getOrderStatistics = async (req, res) => {
     });
 
     const bucketKey = (date) => {
-      const d = new Date(date);
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      if (groupBy === 'month') return `${y}-${m}`;
-      const day = String(d.getDate()).padStart(2, '0');
-      return `${y}-${m}-${day}`;
+      const ymd = vnDayKey(date);
+      return groupBy === 'month' ? ymd.slice(0, 7) : ymd;
     };
 
     const buckets = new Map();
@@ -305,9 +323,12 @@ exports.getOrderStatistics = async (req, res) => {
         }
       }
     } else {
-      const keys = [...buckets.keys()].sort();
+      // With a full date range, show every day (zero-filled) so gaps are visible
+      const keys = isYmd(from) && isYmd(to)
+        ? enumerateDays(from, to)
+        : [...buckets.keys()].sort();
       trend = keys.map((key) => {
-        const item = buckets.get(key);
+        const item = buckets.get(key) || { orders: 0, revenue: 0, cost: 0 };
         return {
           date: key,
           orders: item.orders,
