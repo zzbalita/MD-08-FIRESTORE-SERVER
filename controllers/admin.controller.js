@@ -94,15 +94,20 @@ exports.register = async (req, res) => {
         email: normalizedEmail,
         phone: normalizedPhone,
         role: "staff",
-        status: "pending",
+        status: "active",
       },
     });
 
-    console.log("Saved staff id:", newStaff.id);
-    console.log("=== END DEBUG ===");
-
     res.status(201).json({
-      message: "Đăng ký thành công! Vui lòng chờ admin phê duyệt trước khi đăng nhập."
+      message: `Tạo tài khoản nhân viên thành công (${newStaff.staffCode}).`,
+      staff: {
+        id: newStaff.id,
+        staffCode: newStaff.staffCode,
+        name: newStaff.name,
+        phone: newStaff.phone,
+        email: newStaff.email,
+        status: newStaff.status,
+      },
     });
   } catch (error) {
     console.error("Register error:", error);
