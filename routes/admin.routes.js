@@ -13,11 +13,11 @@ const {
 
 // Public routes (admin accounts are created directly in DB)
 router.post("/login", loginLimiter, adminController.login);
-router.post("/send-otp", otpSendLimiter, adminController.sendAdminOtp);
-router.post("/reset-password", otpVerifyLimiter, adminController.resetAdminPassword);
 
-// Admin-only: create staff account from admin dashboard
+// Admin-only: create staff account and reset passwords from admin dashboard
 router.post("/register", authAdmin, signupLimiter, adminController.register);
+router.post("/send-otp", authAdmin, otpSendLimiter, adminController.sendAdminOtp);
+router.post("/reset-password", authAdmin, otpVerifyLimiter, adminController.resetAdminPassword);
 
 // Protected route (controller handles both admin and staff accounts)
 router.post("/change-password", authAdminOrStaff, passwordChangeLimiter, adminController.changePassword);
