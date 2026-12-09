@@ -284,9 +284,13 @@ exports.getOrderById = async (req, res) => {
 
     if (!order) return res.status(404).json({ message: "Không tìm thấy." });
 
-    const isStaff = req.user.role === "admin" || req.user.role === "staff";
-    if (!isStaff && order.userId !== req.user.userId) {
+    const isAdmin = req.user.role === "admin";
+    const isStaff = req.user.role === "staff";
+    if (!isAdmin && !isStaff && order.userId !== req.user.userId) {
       return res.status(403).json({ message: "Không có quyền." });
+    }
+    if (isStaff && order.handledById && order.handledById !== req.user.userId) {
+      return res.status(403).json({ message: "Không có quyền xem đơn hàng của nhân viên khác." });
     }
     if (req.user.isGuest && order.createdAt < req.user.guestSince) {
       return res.status(404).json({ message: "Không tìm thấy." });
@@ -323,6 +327,14 @@ exports.updateOrderStatus = async (req, res) => {
       },
     });
     if (!order) return res.status(404).json({ message: "Không thấy đơn." });
+
+    if (
+      req.user?.role === "staff" &&
+      order.handledById &&
+      order.handledById !== req.user.userId
+    ) {
+      return res.status(403).json({ message: "Đơn hàng này đã được xử lý bởi người khác." });
+    }
 
     const currentStatus = order.status;
 
@@ -426,8 +438,18 @@ exports.getAllOrders = async (req, res) => {
     const { status, sort, handledById, handledByCode } = req.query;
     const where = {};
     if (status) where.status = status;
-    if (handledById && isUuid(handledById)) where.handledById = handledById;
-    if (handledByCode) where.handledByCode = { equals: String(handledByCode).trim(), mode: "insensitive" };
+
+    if (req.user?.role === "staff") {
+      // Staff only see unassigned orders (to pick up) and orders they handled themselves
+      where.OR = [
+        { handledById: null },
+        { handledById: req.user.userId },
+      ];
+    } else {
+      if (handledById && isUuid(handledById)) where.handledById = handledById;
+      if (handledByCode) where.handledByCode = { equals: String(handledByCode).trim(), mode: "insensitive" };
+    }
+
     const orders = await prisma.order.findMany({
       where,
       include: ORDER_INCLUDE,
