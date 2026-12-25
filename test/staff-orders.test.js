@@ -58,10 +58,12 @@ test('only one concurrent claim counts sales and the employee keeps credit on ad
   assert.equal(sold, 2);
   const owner = [a, b][claims.findIndex(r => r.code === 200)];
   assert.equal(order.handledById, owner);
+  assert.equal(order.deliveredAt, undefined);
   const delivery = await call(updateOrderStatus, {
     user: { userId: randomUUID(), role: 'admin' }, body: { status: 'delivered' },
   });
   assert.equal(delivery.code, 200);
+  assert.ok(order.deliveredAt instanceof Date);
   assert.equal(delivery.body.order.handled_by.id, owner);
   assert.equal(delivery.body.order.handled_by.role, 'staff');
   assert.equal(sold, 2);
@@ -71,25 +73,34 @@ test('report separates identical names by account, counts all handled orders and
   const inactive = randomUUID();
   const idle = randomUUID();
   prisma.staff.findMany = async () => [a, b, idle].map(id => ({ id, name: 'An' }));
-  const group = (handledById, status, count, amount) => ({
-    handledById, status, _count: { _all: count }, _sum: { totalAmount: amount },
+  const group = (handledById, count, amount) => ({
+    handledById, _count: { _all: count }, _sum: { totalAmount: amount },
     _max: { handledByName: 'An', handledByCode: 'NV' },
   });
-  let query;
+  const queries = [];
   prisma.order.groupBy = async args => {
-    query = args;
-    return [group(a, 'delivered', 2, 400000), group(b, 'delivered', 1, 150000),
-      group(a, 'confirmed', 1, 50000), group(inactive, 'delivered', 1, 80000)];
+    queries.push(args);
+    // The inactive employee delivered an order created before this month.
+    return args.where.status === 'delivered'
+      ? [group(a, 2, 400000), group(b, 1, 150000), group(inactive, 1, 80000)]
+      : [group(a, 3), group(b, 1)];
   };
   const result = await call(getStaffRevenue, { query: { from: '2026-12-01', to: '2026-12-31' } });
   assert.equal(result.code, 200);
-  assert.deepEqual(query.by, ['handledById', 'status']);
-  assert.equal(query.where.handledByRole, 'staff');
-  assert.deepEqual(query.where.handledById, { not: null });
-  assert.equal(query.where.createdAt.gte.toISOString(), '2026-11-30T17:00:00.000Z');
-  assert.equal(query.where.createdAt.lte.toISOString(), '2026-12-31T16:59:59.999Z');
+  for (const query of queries) {
+    assert.deepEqual(query.by, ['handledById']);
+    assert.equal(query.where.handledByRole, 'staff');
+    assert.deepEqual(query.where.handledById, { not: null });
+  }
+  const range = { gte: new Date('2026-11-30T17:00:00Z'), lt: new Date('2026-12-31T17:00:00Z') };
+  const [handled, delivered] = queries;
+  assert.deepEqual(handled.where.createdAt, range);
+  assert.equal(delivered.where.createdAt, undefined);
+  assert.deepEqual(delivered.where.OR, [
+    { deliveredAt: range }, { deliveredAt: null, updatedAt: range },
+  ]);
   assert.deepEqual(result.body.staff.map(r => [r.id, r.handled, r.delivered, r.revenue]), [
-    [a, 3, 2, 400000], [b, 1, 1, 150000], [inactive, 1, 1, 80000], [idle, 0, 0, 0],
+    [a, 3, 2, 400000], [b, 1, 1, 150000], [inactive, 0, 1, 80000], [idle, 0, 0, 0],
   ]);
 });
 

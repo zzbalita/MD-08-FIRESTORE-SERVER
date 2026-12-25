@@ -3,6 +3,20 @@
 ## Already stable (database)
 Neon Postgres is live via `DATABASE_URL` in `.env` (Singapore).
 
+### Staff revenue by delivery date
+
+Before deploying the delivery-date API to an existing database, apply the
+additive schema change against the intended `DATABASE_URL` from the server root.
+
+```sh
+npx prisma db execute --schema prisma/schema.prisma --file sql/add_order_delivery_time.sql
+npx prisma generate
+```
+
+The previous API can keep running during this change. Deploy the API before
+the admin dashboard. Orders delivered before the update use their last update
+time as an estimate. New deliveries record the completion timestamp directly.
+
 ## API host — pick one
 
 ### A) Fly.io (best free always-on option)

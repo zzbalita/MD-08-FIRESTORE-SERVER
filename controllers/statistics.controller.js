@@ -187,20 +187,33 @@ exports.getStaffRevenue = async (req, res) => {
   }
 
   try {
-    const createdAt = {};
-    if (from) createdAt.gte = vnDayStart(from);
-    if (to) createdAt.lte = vnDayEnd(to);
-    const [staff, groups] = await Promise.all([
+    const range = {};
+    if (from) range.gte = vnDayStart(from);
+    // Use the next midnight exclusively, including sub-millisecond rows in PostgreSQL.
+    if (to) range.lt = new Date(vnDayStart(to).getTime() + 86400000);
+    const byStaff = {
+      by: ['handledById'],
+      _count: { _all: true },
+      _max: { handledByCode: true, handledByName: true },
+    };
+    const assigned = { handledByRole: 'staff', handledById: { not: null } };
+    // Delivery is terminal. Legacy orders have only the last update as an estimate.
+    const deliveryDates = from || to ? {
+      OR: [{ deliveredAt: range }, { deliveredAt: null, updatedAt: range }],
+    } : {};
+    const [staff, handled, delivered] = await Promise.all([
       prisma.staff.findMany({
         where: { status: 'active' },
         select: { id: true, name: true, staffCode: true },
       }),
       prisma.order.groupBy({
-        by: ['handledById', 'status'],
-        where: { handledByRole: 'staff', handledById: { not: null }, createdAt },
-        _count: { _all: true },
+        ...byStaff,
+        where: { ...assigned, createdAt: range },
+      }),
+      prisma.order.groupBy({
+        ...byStaff,
+        where: { ...assigned, status: 'delivered', ...deliveryDates },
         _sum: { totalAmount: true },
-        _max: { handledByCode: true, handledByName: true },
       }),
     ]);
 
@@ -212,14 +225,14 @@ exports.getStaffRevenue = async (req, res) => {
       return row;
     }
     for (const person of staff) addRow(person.id, person.name, person.staffCode);
-    for (const group of groups) {
-      const { handledById: id, _max, _count } = group;
-      const row = rows.get(id) || addRow(id, _max.handledByName, _max.handledByCode);
-      row.handled += _count._all;
-      if (group.status === 'delivered') {
-        row.delivered = _count._all;
-        row.revenue = numberish(group._sum.totalAmount) || 0;
-      }
+    function rowFor({ handledById: id, _max }) {
+      return rows.get(id) || addRow(id, _max.handledByName, _max.handledByCode);
+    }
+    for (const group of handled) rowFor(group).handled = group._count._all;
+    for (const group of delivered) {
+      const row = rowFor(group);
+      row.delivered = group._count._all;
+      row.revenue = numberish(group._sum.totalAmount) || 0;
     }
     res.json({ staff: [...rows.values()].sort((a, b) =>
       b.revenue - a.revenue || b.handled - a.handled ||

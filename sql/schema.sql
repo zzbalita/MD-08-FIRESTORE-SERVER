@@ -267,6 +267,7 @@ CREATE TABLE orders (
   payment_method    VARCHAR(32) NOT NULL, -- cash | momo | vnpay
   total_amount      NUMERIC(14, 2) NOT NULL,
   status            VARCHAR(32) NOT NULL DEFAULT 'pending', -- pending | confirmed | delivered
+  delivered_at      TIMESTAMPTZ,
   -- payment_info from Mongo
   payment_transaction_id TEXT,
   payment_pay_type  TEXT,
@@ -278,6 +279,7 @@ CREATE TABLE orders (
 CREATE INDEX idx_orders_user ON orders (user_id);
 CREATE INDEX idx_orders_status ON orders (status);
 CREATE INDEX idx_orders_created ON orders (created_at DESC);
+CREATE INDEX orders_delivered_at_idx ON orders (delivered_at);
 
 CREATE TABLE order_items (
   id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),

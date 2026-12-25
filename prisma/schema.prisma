@@ -332,6 +332,7 @@ model Order {
   handledByCode        String?  @map("handled_by_code") @db.VarChar(32)
   handledByName        String?  @map("handled_by_name") @db.VarChar(255)
   handledByRole        String?  @map("handled_by_role") @db.VarChar(32) // staff | admin
+  deliveredAt          DateTime? @map("delivered_at") @db.Timestamptz(6)
   paymentTransactionId String?  @map("payment_transaction_id")
   paymentPayType       String?  @map("payment_pay_type")
   paymentMomoResponse  Json?    @map("payment_momo_response")
@@ -346,6 +347,7 @@ model Order {
   @@index([userId])
   @@index([status])
   @@index([handledById])
+  @@index([deliveredAt])
   @@index([createdAt(sort: Desc)])
   @@map("orders")
 }

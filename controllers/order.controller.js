@@ -384,7 +384,11 @@ exports.updateOrderStatus = async (req, res) => {
         // Only one concurrent request can claim this state and increment sold.
         const changed = await tx.order.updateMany({
           where: { id, status: currentStatus, handledById: order.handledById },
-          data: { status: newStatus, ...handlerData },
+          data: {
+            status: newStatus,
+            ...handlerData,
+            ...(newStatus === "delivered" ? { deliveredAt: new Date() } : {}),
+          },
         });
         if (!changed.count) return null;
 
