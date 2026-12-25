@@ -178,6 +178,59 @@ function enumerateDays(fromYmd, toYmd, maxDays = 366) {
   return out;
 }
 
+exports.getStaffRevenue = async (req, res) => {
+  const { from, to } = req.query;
+  const invalid = [from, to].some(day => day !== undefined && day !== '' &&
+    (!isYmd(day) || !Number.isFinite(+vnDayStart(day)) || vnDayKey(vnDayStart(day)) !== day));
+  if (invalid || (from && to && from > to)) {
+    return res.status(400).json({ message: 'Khoảng ngày không hợp lệ.' });
+  }
+
+  try {
+    const createdAt = {};
+    if (from) createdAt.gte = vnDayStart(from);
+    if (to) createdAt.lte = vnDayEnd(to);
+    const [staff, groups] = await Promise.all([
+      prisma.staff.findMany({
+        where: { status: 'active' },
+        select: { id: true, name: true, staffCode: true },
+      }),
+      prisma.order.groupBy({
+        by: ['handledById', 'status'],
+        where: { handledByRole: 'staff', handledById: { not: null }, createdAt },
+        _count: { _all: true },
+        _sum: { totalAmount: true },
+        _max: { handledByCode: true, handledByName: true },
+      }),
+    ]);
+
+    // Preserve historical orders even if the account is disabled or removed.
+    const rows = new Map();
+    function addRow(id, name, code) {
+      const row = { id, name, code, handled: 0, delivered: 0, revenue: 0 };
+      rows.set(id, row);
+      return row;
+    }
+    for (const person of staff) addRow(person.id, person.name, person.staffCode);
+    for (const group of groups) {
+      const { handledById: id, _max, _count } = group;
+      const row = rows.get(id) || addRow(id, _max.handledByName, _max.handledByCode);
+      row.handled += _count._all;
+      if (group.status === 'delivered') {
+        row.delivered = _count._all;
+        row.revenue = numberish(group._sum.totalAmount) || 0;
+      }
+    }
+    res.json({ staff: [...rows.values()].sort((a, b) =>
+      b.revenue - a.revenue || b.handled - a.handled ||
+      (a.name || '').localeCompare(b.name || '', 'vi') || a.id.localeCompare(b.id)
+    ) });
+  } catch (err) {
+    console.error('Lỗi thống kê doanh thu theo nhân viên:', err);
+    res.status(500).json({ message: 'Không thể tải doanh thu theo nhân viên.' });
+  }
+};
+
 exports.getOrderStatistics = async (req, res) => {
   try {
     const { from, to, limit = 5, groupBy = 'day' } = req.query;

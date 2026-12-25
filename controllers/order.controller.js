@@ -347,9 +347,12 @@ exports.updateOrderStatus = async (req, res) => {
       });
     }
 
-    // Look up the staff/admin handling this order
+    // The first handler keeps credit even if an admin completes delivery.
     let handlerData = {};
-    if (req.user?.userId && isUuid(req.user.userId)) {
+    if (!order.handledById) {
+      if (!isUuid(req.user?.userId)) {
+        return res.status(403).json({ message: "Không xác định được người xử lý." });
+      }
       if (req.user.role === "staff") {
         const staff = await prisma.staff.findUnique({
           where: { id: req.user.userId },
@@ -378,6 +381,13 @@ exports.updateOrderStatus = async (req, res) => {
     let updatedOrder;
     try {
       updatedOrder = await prisma.$transaction(async (tx) => {
+        // Only one concurrent request can claim this state and increment sold.
+        const changed = await tx.order.updateMany({
+          where: { id, status: currentStatus, handledById: order.handledById },
+          data: { status: newStatus, ...handlerData },
+        });
+        if (!changed.count) return null;
+
         // Stock is already reserved/deducted at add-to-cart / order creation time;
         // on confirmation we only increment sold count.
         if (currentStatus === "pending" && newStatus === "confirmed") {
@@ -390,9 +400,8 @@ exports.updateOrderStatus = async (req, res) => {
           }
         }
 
-        return tx.order.update({
+        return tx.order.findUniqueOrThrow({
           where: { id },
-          data: { status: newStatus, ...handlerData },
           include: ORDER_INCLUDE,
         });
       });
@@ -401,6 +410,10 @@ exports.updateOrderStatus = async (req, res) => {
         return res.status(400).json({ message: stockErr.message });
       }
       throw stockErr;
+    }
+
+    if (!updatedOrder) {
+      return res.status(409).json({ message: "Đơn hàng đã được xử lý. Vui lòng tải lại danh sách." });
     }
 
     const productImage = order.items[0]?.product?.image || order.items[0]?.image || null;
