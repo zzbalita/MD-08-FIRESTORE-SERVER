@@ -98,7 +98,6 @@ function serializeProduct(product) {
     image: product.image,
     images,
     description,
-    import_price: numberish(product.importPrice ?? product.import_price),
     price: numberish(product.price),
     quantity: product.quantity ?? 0,
     sold: product.sold ?? 0,

@@ -159,7 +159,7 @@ model Product {
   originId     String?   @map("origin_id") @db.Uuid
   categoryName String?   @map("category_name") @db.VarChar(255)
   originName   String?   @map("origin_name") @db.VarChar(255)
-  importPrice  Decimal   @map("import_price") @db.Decimal(14, 2)
+  importPrice  Decimal   @default(0) @map("import_price") @db.Decimal(14, 2) @ignore
   price        Decimal   @db.Decimal(14, 2)
   quantity     Int       @default(0)
   sold         Int       @default(0)
@@ -554,4 +554,23 @@ model UserStatus {
   @@index([lastActivity(sort: Desc)])
   @@index([userType, isOnline])
   @@map("user_statuses")
+}
+
+// Daily purchases, expenses and optional closing inventory. Integer grams and whole đồng.
+model FinanceEntry {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  day           DateTime @db.Date
+  kind          String   @db.VarChar(16)
+  note          String   @db.VarChar(250)
+  amount        Decimal  @db.Decimal(15, 0)
+  liveGrams     Int      @default(0) @map("live_grams")
+  pigCount      Int      @default(0) @map("pig_count")
+  pricePerKg    Decimal  @default(0) @map("price_per_kg") @db.Decimal(15, 0)
+  slaughter     Decimal  @default(0) @db.Decimal(15, 0)
+  transport     Decimal  @default(0) @db.Decimal(15, 0)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([day, createdAt])
+  @@map("finance_entries")
 }

@@ -123,7 +123,7 @@ CREATE TABLE products (
   -- Denormalized name snapshots (matches current Mongo string refs)
   category_name   VARCHAR(255),
   origin_name     VARCHAR(255),
-  import_price    NUMERIC(14, 2) NOT NULL,
+  import_price    NUMERIC(14, 2) NOT NULL DEFAULT 0,
   price           NUMERIC(14, 2) NOT NULL,
   quantity        INTEGER NOT NULL DEFAULT 0,    -- sum of variation qty
   sold            INTEGER NOT NULL DEFAULT 0,
@@ -250,6 +250,28 @@ CREATE TABLE wishlist_items (
 CREATE INDEX idx_wishlist_items_wishlist ON wishlist_items (wishlist_id);
 
 -- -----------------------------------------------------------------------------
+-- Daily purchases and expenses
+CREATE TABLE IF NOT EXISTS finance_entries (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  day DATE NOT NULL,
+  kind VARCHAR(16) NOT NULL CHECK (kind IN ('batch','closing','tax','labor','operating')),
+  note VARCHAR(250) NOT NULL,
+  amount NUMERIC(15,0) NOT NULL CHECK (amount >= 0),
+  live_grams INTEGER NOT NULL DEFAULT 0,
+  pig_count INTEGER NOT NULL DEFAULT 0,
+  price_per_kg NUMERIC(15,0) NOT NULL DEFAULT 0,
+  slaughter NUMERIC(15,0) NOT NULL DEFAULT 0,
+  transport NUMERIC(15,0) NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK (live_grams >= 0 AND pig_count >= 0 AND price_per_kg >= 0 AND slaughter >= 0 AND transport >= 0),
+  CHECK ((kind = 'batch' AND pig_count > 0 AND live_grams > 0 AND price_per_kg > 0 AND amount > 0)
+    OR (kind <> 'batch' AND pig_count = 0 AND live_grams = 0 AND price_per_kg = 0
+      AND slaughter = 0 AND transport = 0 AND (kind = 'closing' OR amount > 0)))
+);
+CREATE INDEX IF NOT EXISTS finance_entries_day_created_at_idx ON finance_entries (day, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS finance_closing_day ON finance_entries(day) WHERE kind = 'closing';
+
 -- Orders + order_items (address + payment_info embedded as columns/JSONB)
 -- -----------------------------------------------------------------------------
 

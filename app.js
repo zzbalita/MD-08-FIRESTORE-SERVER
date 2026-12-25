@@ -161,6 +161,7 @@ app.use("/api/admin", require("./routes/admin.routes"));
 app.use("/api/admin/staff", require("./routes/staff.routes"));
 app.use("/api/admin", require("./routes/adminUser.routes"));
 app.use('/api/admin/statistics', statisticsRoutes);
+app.use('/api/admin/finance', require('./routes/finance.routes'));
 
 // 3. Nhóm route Sản phẩm & Danh mục
 app.use("/api/products", require("./routes/product.routes"));

@@ -301,7 +301,6 @@ exports.createProduct = async (req, res) => {
   const {
     name,
     price,
-    import_price,
     category,
     origin,
     description,
@@ -319,11 +318,6 @@ exports.createProduct = async (req, res) => {
     const priceNum = Number(price);
     if (!price || isNaN(priceNum) || priceNum <= 0) {
       return res.status(400).json({ message: "Giá phải là số dương." });
-    }
-
-    const importPriceNum = Number(import_price);
-    if (!import_price || isNaN(importPriceNum) || importPriceNum <= 0) {
-      return res.status(400).json({ message: "Giá nhập phải là số dương." });
     }
 
     let parsedDescription = [];
@@ -391,7 +385,6 @@ exports.createProduct = async (req, res) => {
         name: name.trim(),
         image: imageURL,
         price: priceNum,
-        importPrice: importPriceNum,
         quantity: totalQuantity,
         categoryId,
         categoryName,
@@ -476,14 +469,6 @@ exports.updateProduct = async (req, res) => {
     if (typeof req.body.is_featured !== "undefined") {
       data.isFeatured =
         req.body.is_featured === "true" || req.body.is_featured === true;
-    }
-
-    if (req.body.import_price) {
-      const importPriceNum = Number(req.body.import_price);
-      if (!importPriceNum || isNaN(importPriceNum) || importPriceNum <= 0) {
-        return res.status(400).json({ message: "Giá nhập phải là số dương." });
-      }
-      data.importPrice = importPriceNum;
     }
 
     if (req.body.description) {
@@ -751,7 +736,7 @@ exports.restockProduct = async (req, res) => {
       return res.status(404).json({ message: "Sản phẩm không tồn tại." });
     }
 
-    const { items, quantity, allowNew = false, import_price } = req.body;
+    const { items, quantity, allowNew = false } = req.body;
 
     const product = await prisma.product.findUnique({
       where: { id },
@@ -762,15 +747,6 @@ exports.restockProduct = async (req, res) => {
     }
 
     const data = {};
-    if (import_price !== undefined) {
-      const newImportPrice = Number(import_price);
-      if (!isNaN(newImportPrice) && newImportPrice > 0) {
-        data.importPrice = newImportPrice;
-      } else {
-        return res.status(400).json({ message: "Giá nhập phải là số dương." });
-      }
-    }
-
     const hasVariations =
       Array.isArray(product.variations) && product.variations.length > 0;
 

@@ -56,12 +56,7 @@ exports.getProductStatistics = async (req, res) => {
       where: { ...activeWhere, status: 'out_of_stock' },
     });
 
-    const orderWhere = { status: 'delivered' };
-    if (from || to) {
-      orderWhere.createdAt = {};
-      if (from) orderWhere.createdAt.gte = new Date(from);
-      if (to) orderWhere.createdAt.lte = new Date(to);
-    }
+    const orderWhere = { status: 'delivered', ...deliveryDates(from, to) };
 
     const deliveredOrders = await prisma.order.findMany({
       where: orderWhere,
@@ -163,7 +158,6 @@ const vnDateFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: VN_TZ, year
 
 const isYmd = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 const vnDayStart = (ymd) => new Date(`${ymd}T00:00:00${VN_OFFSET}`);
-const vnDayEnd = (ymd) => new Date(`${ymd}T23:59:59.999${VN_OFFSET}`);
 const vnDayKey = (date) => vnDateFormatter.format(new Date(date)); // YYYY-MM-DD in VN time
 const vnToday = () => vnDayKey(new Date());
 
@@ -178,6 +172,21 @@ function enumerateDays(fromYmd, toYmd, maxDays = 366) {
   return out;
 }
 
+function dayRange(from, to) {
+  const range = {};
+  if (isYmd(from)) range.gte = vnDayStart(from);
+  if (isYmd(to)) range.lt = new Date(vnDayStart(to).getTime() + 86400000);
+  return range;
+}
+
+// Delivery is terminal. Legacy orders use their last update as an estimate.
+function deliveryDates(from, to) {
+  const range = dayRange(from, to);
+  return Object.keys(range).length ? {
+    OR: [{ deliveredAt: range }, { deliveredAt: null, updatedAt: range }],
+  } : {};
+}
+
 exports.getStaffRevenue = async (req, res) => {
   const { from, to } = req.query;
   const invalid = [from, to].some(day => day !== undefined && day !== '' &&
@@ -187,20 +196,13 @@ exports.getStaffRevenue = async (req, res) => {
   }
 
   try {
-    const range = {};
-    if (from) range.gte = vnDayStart(from);
-    // Use the next midnight exclusively, including sub-millisecond rows in PostgreSQL.
-    if (to) range.lt = new Date(vnDayStart(to).getTime() + 86400000);
+    const range = dayRange(from, to);
     const byStaff = {
       by: ['handledById'],
       _count: { _all: true },
       _max: { handledByCode: true, handledByName: true },
     };
     const assigned = { handledByRole: 'staff', handledById: { not: null } };
-    // Delivery is terminal. Legacy orders have only the last update as an estimate.
-    const deliveryDates = from || to ? {
-      OR: [{ deliveredAt: range }, { deliveredAt: null, updatedAt: range }],
-    } : {};
     const [staff, handled, delivered] = await Promise.all([
       prisma.staff.findMany({
         where: { status: 'active' },
@@ -212,7 +214,7 @@ exports.getStaffRevenue = async (req, res) => {
       }),
       prisma.order.groupBy({
         ...byStaff,
-        where: { ...assigned, status: 'delivered', ...deliveryDates },
+        where: { ...assigned, status: 'delivered', ...deliveryDates(from, to) },
         _sum: { totalAmount: true },
       }),
     ]);
@@ -248,74 +250,32 @@ exports.getOrderStatistics = async (req, res) => {
   try {
     const { from, to, limit = 5, groupBy = 'day' } = req.query;
 
-    const dateFilter = {};
-    if (isYmd(from) || isYmd(to)) {
-      dateFilter.createdAt = {};
-      if (isYmd(from)) dateFilter.createdAt.gte = vnDayStart(from);
-      if (isYmd(to)) dateFilter.createdAt.lte = vnDayEnd(to);
-    }
+    const dateFilter = { createdAt: dayRange(from, to) };
+    const deliveredFilter = { status: 'delivered', ...deliveryDates(from, to) };
 
     const [totalOrders, pendingOrders, confirmedOrders, deliveredOrders] = await Promise.all([
       prisma.order.count({ where: dateFilter }),
       prisma.order.count({ where: { ...dateFilter, status: 'pending' } }),
       prisma.order.count({ where: { ...dateFilter, status: 'confirmed' } }),
-      prisma.order.count({ where: { ...dateFilter, status: 'delivered' } }),
+      prisma.order.count({ where: deliveredFilter }),
     ]);
 
-    const deliveredOrdersData = await prisma.order.findMany({
-      where: { ...dateFilter, status: 'delivered' },
+    const trendOrders = await prisma.order.findMany({
+      where: deliveredFilter,
+      select: { deliveredAt: true, updatedAt: true, totalAmount: true },
     });
-
-    let totalRevenue = 0;
-    deliveredOrdersData.forEach((order) => {
-      totalRevenue += numberish(order.totalAmount) || 0;
+    const totalRevenue = trendOrders.reduce((n, order) => n + numberish(order.totalAmount), 0);
+    const today = vnToday();
+    const todaySales = await prisma.order.aggregate({
+      where: { status: 'delivered', ...deliveryDates(today, today) },
+      _sum: { totalAmount: true },
     });
-
-    // Total cost from all products' current stock * import price
-    const allProductsForCost = await prisma.product.findMany({
-      include: { variations: true },
-    });
-    let totalCost = 0;
-    for (const product of allProductsForCost) {
-      const qty = productStock(product);
-      totalCost += qty * (numberish(product.importPrice) || 0);
-    }
-
-    const totalProfit = totalRevenue - totalCost;
-
-    const todayStart = vnDayStart(vnToday());
-    const todayOrders = await prisma.order.findMany({
-      where: {
-        status: 'delivered',
-        createdAt: { gte: todayStart },
-      },
-      include: {
-        items: {
-          include: { product: { select: { importPrice: true } } },
-        },
-      },
-    });
-
-    let todayRevenue = 0;
-    let todayCostOfSold = 0;
-    let todayOrderCount = 0;
-
-    todayOrders.forEach((order) => {
-      todayRevenue += numberish(order.totalAmount) || 0;
-      todayOrderCount += 1;
-      order.items.forEach((item) => {
-        todayCostOfSold +=
-          (numberish(item.product?.importPrice) || 0) * (item.quantity || 0);
-      });
-    });
-
-    const todayShipperFee = 30000 * todayOrderCount;
-    const todayProfit = todayRevenue - todayCostOfSold - todayShipperFee;
+    const todayRevenue = numberish(todaySales._sum.totalAmount) || 0;
 
     // Top customers via groupBy
     const customerGroups = await prisma.order.groupBy({
       by: ['userId'],
-      where: { ...dateFilter, status: 'delivered' },
+      where: deliveredFilter,
       _sum: { totalAmount: true },
       _count: { id: true },
       orderBy: { _sum: { totalAmount: 'desc' } },
@@ -345,16 +305,6 @@ exports.getOrderStatistics = async (req, res) => {
     if (isYmd(from)) targetYear = Number(from.slice(0, 4));
     else if (isYmd(to)) targetYear = Number(to.slice(0, 4));
 
-    const trendOrders = await prisma.order.findMany({
-      where: { ...dateFilter, status: 'delivered' },
-      include: {
-        items: {
-          include: { product: { select: { importPrice: true } } },
-        },
-      },
-      orderBy: { createdAt: 'asc' },
-    });
-
     const bucketKey = (date) => {
       const ymd = vnDayKey(date);
       return groupBy === 'month' ? ymd.slice(0, 7) : ymd;
@@ -362,13 +312,10 @@ exports.getOrderStatistics = async (req, res) => {
 
     const buckets = new Map();
     for (const order of trendOrders) {
-      const key = bucketKey(order.createdAt);
-      const prev = buckets.get(key) || { orders: 0, revenue: 0, cost: 0 };
+      const key = bucketKey(order.deliveredAt || order.updatedAt);
+      const prev = buckets.get(key) || { orders: 0, revenue: 0 };
       prev.orders += 1;
       prev.revenue += numberish(order.totalAmount) || 0;
-      order.items.forEach((item) => {
-        prev.cost += (numberish(item.product?.importPrice) || 0) * (item.quantity || 0);
-      });
       buckets.set(key, prev);
     }
 
@@ -382,10 +329,9 @@ exports.getOrderStatistics = async (req, res) => {
             date: monthStr,
             orders: monthData.orders,
             revenue: monthData.revenue,
-            profit: monthData.revenue - monthData.cost,
           });
         } else {
-          trend.push({ date: monthStr, orders: 0, revenue: 0, profit: 0 });
+          trend.push({ date: monthStr, orders: 0, revenue: 0 });
         }
       }
     } else {
@@ -404,12 +350,11 @@ exports.getOrderStatistics = async (req, res) => {
         ? enumerateDays(rangeFrom, rangeTo)
         : [...buckets.keys()].sort();
       trend = keys.map((key) => {
-        const item = buckets.get(key) || { orders: 0, revenue: 0, cost: 0 };
+        const item = buckets.get(key) || { orders: 0, revenue: 0 };
         return {
           date: key,
           orders: item.orders,
           revenue: item.revenue,
-          profit: item.revenue - item.cost,
         };
       });
     }
@@ -421,10 +366,7 @@ exports.getOrderStatistics = async (req, res) => {
         confirmedOrders,
         deliveredOrders,
         totalRevenue,
-        totalCost,
-        totalProfit,
         todayRevenue,
-        todayProfit,
       },
       topCustomers,
       trend,
@@ -456,21 +398,17 @@ exports.getInventoryStatistics = async (req, res) => {
 
     let totalStock = 0;
     let totalValueSell = 0;
-    let totalValueImport = 0;
 
     allProducts.forEach((product) => {
       const totalQty = productStock(product);
       totalStock += totalQty;
       const price = numberish(product.price) || 0;
-      const importPrice = numberish(product.importPrice) || 0;
       totalValueSell += price * totalQty;
-      totalValueImport += importPrice * totalQty;
     });
 
     const overview = {
       totalStock,
       totalValueSell,
-      totalValueImport,
     };
 
     let products = [];
@@ -479,18 +417,15 @@ exports.getInventoryStatistics = async (req, res) => {
         .map((product) => {
           const stock = productStock(product);
           const price = numberish(product.price) || 0;
-          const importPrice = numberish(product.importPrice) || 0;
           return {
             _id: product.id,
             id: product.id,
             name: product.name,
             price,
-            import_price: importPrice,
             origin: product.originName,
             image: productImageUrl(product),
             totalStock: stock,
             inventoryValueSell: stock * price,
-            inventoryValueImport: stock * importPrice,
           };
         })
         .filter((p) => {
@@ -516,16 +451,13 @@ exports.getInventoryStatistics = async (req, res) => {
         if (!catName || !activeCategoryNames.has(catName)) continue;
         const qty = productStock(product);
         const price = numberish(product.price) || 0;
-        const importPrice = numberish(product.importPrice) || 0;
         const prev = byCat.get(catName) || {
           category: catName,
           totalStock: 0,
           totalValueSell: 0,
-          totalValueImport: 0,
         };
         prev.totalStock += qty;
         prev.totalValueSell += qty * price;
-        prev.totalValueImport += qty * importPrice;
         byCat.set(catName, prev);
       }
       stockByCategory = [...byCat.values()].sort((a, b) =>
@@ -555,7 +487,6 @@ exports.getInventoryProductList = async (req, res) => {
         category: product.categoryName,
         origin: product.originName,
         price: numberish(product.price),
-        import_price: numberish(product.importPrice),
         image: productImageUrl(product),
         status: productStatusLabel(product.status),
         totalStock: productStock(product),

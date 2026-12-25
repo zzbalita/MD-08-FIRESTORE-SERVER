@@ -17,6 +17,28 @@ The previous API can keep running during this change. Deploy the API before
 the admin dashboard. Orders delivered before the update use their last update
 time as an estimate. New deliveries record the completion timestamp directly.
 
+### Admin finance and whole-pig purchasing
+
+Apply the migration before the updated API, then publish ADMIN. The product
+cost column remains for rollback. New products no longer require a manual cost.
+
+```sh
+npx prisma db execute --schema prisma/schema.prisma --file sql/add_finance_entries.sql
+npx prisma generate
+node --test test/*.test.js
+```
+
+Record the daily pig count and combined live weight at the purchase price
+per kg. Add slaughter and inbound transport once. Labor, tax and other
+expenses use their recorded dates. Delivered revenue includes shipping
+charged to the customer.
+
+If stock remains, record one closing value at cost per day, including days
+without new purchases. No entry means zero remaining. The following day
+opens with that value. The simplified report does not adjust catalog stock.
+Apply the SQL migration above even on databases provisioned with Prisma
+to enforce the unique daily closing entry.
+
 ## API host — pick one
 
 ### A) Fly.io (best free always-on option)
