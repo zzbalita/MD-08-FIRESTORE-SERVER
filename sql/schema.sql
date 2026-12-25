@@ -258,6 +258,7 @@ CREATE TABLE IF NOT EXISTS finance_entries (
   note VARCHAR(250) NOT NULL,
   amount NUMERIC(15,0) NOT NULL CHECK (amount >= 0),
   live_grams INTEGER NOT NULL DEFAULT 0,
+  usable_grams INTEGER CHECK (usable_grams IS NULL OR (kind = 'batch' AND usable_grams BETWEEN 1 AND live_grams)),
   pig_count INTEGER NOT NULL DEFAULT 0,
   price_per_kg NUMERIC(15,0) NOT NULL DEFAULT 0,
   slaughter NUMERIC(15,0) NOT NULL DEFAULT 0,

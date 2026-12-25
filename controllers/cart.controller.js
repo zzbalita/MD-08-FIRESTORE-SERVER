@@ -1,8 +1,8 @@
+const { packagePrice } = require('../utils/packagePrice');
 const { prisma } = require("../config/prisma");
 const {
   serializeCart,
   isUuid,
-  numberish,
   pickProductId,
 } = require("../utils/serialize");
 
@@ -137,7 +137,7 @@ exports.addToCart = async (req, res) => {
           image: image || product.image,
           packageName,
           quantity: Number(quantity),
-          price: numberish(product.price),
+          price: packagePrice(product.price, packageName),
         },
       });
     }

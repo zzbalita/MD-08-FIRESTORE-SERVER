@@ -27,6 +27,7 @@ function entryData(input) {
   if (kind === 'batch') {
     data.pigCount = integer('pigCount', 1, 10000);
     data.liveGrams = integer('liveGrams', 1, 10000000);
+    data.usableGrams = input.usableGrams == null ? null : integer('usableGrams', 1, data.liveGrams);
     data.pricePerKg = integer('pricePerKg', 1, 10000000);
     data.slaughter = integer('slaughter');
     data.transport = integer('transport');

@@ -1,5 +1,6 @@
+const { packagePrice } = require('./packagePrice');
 const { prisma } = require("../config/prisma");
-const { isUuid, numberish, pickProductId } = require("./serialize");
+const { isUuid, pickProductId } = require("./serialize");
 
 const SHIPPING_FEE = Number(process.env.SHIPPING_FEE || 20000);
 const MAX_QTY_PER_ITEM = 1000;
@@ -53,7 +54,7 @@ async function priceOrderItems(items) {
       );
     }
 
-    const price = numberish(product.price) || 0;
+    const price = packagePrice(product.price, variant.packageName);
     subtotal += price * quantity;
     orderItems.push({
       productId: product.id,

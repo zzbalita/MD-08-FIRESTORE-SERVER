@@ -18,6 +18,7 @@ router.post("/", auth.allowGuest, orderController.createOrder);
 router.post('/cash-order', auth.allowGuest, orderController.createCashOrder);
 router.get('/my-orders', auth.allowGuest, orderController.getMyOrders);
 router.get('/admin/orders', authAdminOrStaff, orderController.getAllOrders);
+router.get('/alerts', auth.allowGuest, require('../controllers/orderAlerts.controller').orderAlerts);
 router.get('/:id', auth.allowGuest, orderController.getOrderById);
 router.put('/:id/status', authAdminOrStaff, orderController.updateOrderStatus);
 router.put('/:id/cancel', auth, orderController.cancelOrder);

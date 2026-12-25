@@ -1,3 +1,4 @@
+const { packagePrice } = require('./packagePrice');
 /**
  * API compatibility helpers for Mongo → Prisma migration.
  * Clients historically expect `_id` and Vietnamese status strings.
@@ -75,6 +76,7 @@ function serializeProduct(product) {
   const variations = Array.isArray(product.variations)
     ? product.variations.map((v) => ({
         package: v.packageName || v.package,
+        price: packagePrice(product.price, v.packageName || v.package),
         quantity: v.quantity,
         _id: v.id,
         id: v.id,
@@ -321,7 +323,7 @@ function serializeCart(cart) {
         image: it.image,
         package: it.packageName ?? it.package,
         quantity: it.quantity,
-        price: numberish(it.price),
+        price: it.product ? packagePrice(it.product.price, it.packageName ?? it.package) : numberish(it.price),
       }))
     : [];
   return {

@@ -563,6 +563,7 @@ model FinanceEntry {
   kind          String   @db.VarChar(16)
   note          String   @db.VarChar(250)
   amount        Decimal  @db.Decimal(15, 0)
+  usableGrams   Int?     @map("usable_grams")
   liveGrams     Int      @default(0) @map("live_grams")
   pigCount      Int      @default(0) @map("pig_count")
   pricePerKg    Decimal  @default(0) @map("price_per_kg") @db.Decimal(15, 0)

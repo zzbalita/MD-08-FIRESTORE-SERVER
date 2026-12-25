@@ -2,7 +2,7 @@ const router = require('express').Router();
 const verifyAdmin = require('../middlewares/authAdmin');
 const { prisma } = require('../config/prisma');
 const { isUuid } = require('../utils/serialize');
-const { calculateFinance, entryData, validDay, offsetDay } = require('../utils/finance');
+const { calculateFinance, entryData, validDay, offsetDay, vnDay } = require('../utils/finance');
 
 router.use(verifyAdmin);
 
@@ -13,6 +13,19 @@ function formatEntry(record) {
   }
   return entry;
 }
+
+router.get('/cost-reference', async (req, res, next) => {
+  try {
+    const to = vnDay(new Date());
+    const from = offsetDay(to, -6);
+    const { _sum } = await prisma.financeEntry.aggregate({
+      where: { kind: 'batch', day: { gte: new Date(from), lte: new Date(to) }, usableGrams: { gt: 0 } },
+      _sum: { amount: true, usableGrams: true },
+    });
+    const costPerKg = _sum.usableGrams ? Math.round(Number(_sum.amount) * 1000 / _sum.usableGrams) : null;
+    res.set('Cache-Control', 'no-store').json({ from, to, costPerKg });
+  } catch (error) { next(error); }
+});
 
 router.get('/', async (req, res, next) => {
   const { from = '', to = '', period = 'day' } = req.query;

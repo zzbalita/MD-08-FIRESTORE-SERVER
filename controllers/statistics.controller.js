@@ -1,3 +1,4 @@
+const { packagePrice } = require('../utils/packagePrice');
 // controllers/statistics.controller.js — Prisma
 const { prisma } = require('../config/prisma');
 const {
@@ -11,6 +12,12 @@ function productStock(product) {
     return product.variations.reduce((sum, v) => sum + (Number(v.quantity) || 0), 0);
   }
   return Number(product.quantity) || 0;
+}
+
+function stockValue(product) {
+  if (!product.variations?.length) return productStock(product) * numberish(product.price);
+  return product.variations.reduce((sum, v) =>
+    sum + v.quantity * packagePrice(product.price, v.packageName), 0);
 }
 
 function productImageUrl(product) {
@@ -402,8 +409,7 @@ exports.getInventoryStatistics = async (req, res) => {
     allProducts.forEach((product) => {
       const totalQty = productStock(product);
       totalStock += totalQty;
-      const price = numberish(product.price) || 0;
-      totalValueSell += price * totalQty;
+      totalValueSell += stockValue(product);
     });
 
     const overview = {
@@ -425,7 +431,7 @@ exports.getInventoryStatistics = async (req, res) => {
             origin: product.originName,
             image: productImageUrl(product),
             totalStock: stock,
-            inventoryValueSell: stock * price,
+            inventoryValueSell: stockValue(product),
           };
         })
         .filter((p) => {
@@ -450,14 +456,13 @@ exports.getInventoryStatistics = async (req, res) => {
         const catName = product.categoryName;
         if (!catName || !activeCategoryNames.has(catName)) continue;
         const qty = productStock(product);
-        const price = numberish(product.price) || 0;
         const prev = byCat.get(catName) || {
           category: catName,
           totalStock: 0,
           totalValueSell: 0,
         };
         prev.totalStock += qty;
-        prev.totalValueSell += qty * price;
+        prev.totalValueSell += stockValue(product);
         byCat.set(catName, prev);
       }
       stockByCategory = [...byCat.values()].sort((a, b) =>

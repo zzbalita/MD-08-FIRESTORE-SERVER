@@ -3,6 +3,19 @@
 ## Already stable (database)
 Neon Postgres is live via `DATABASE_URL` in `.env` (Singapore).
 
+### Optional usable weight and package pricing
+
+For an existing finance table, add the nullable weight column before releasing the API.
+
+```sh
+npx prisma db execute --schema prisma/schema.prisma --file sql/add_usable_weight.sql
+npx prisma generate
+```
+
+Deploy the API before the admin and store builds. Confirm product prices are per kilogram.
+Use package labels such as 500g or 1.5 kg. Non-weight labels keep their listed price.
+Existing orders keep their recorded amounts. Open carts use current prices on reload.
+
 ### Staff revenue by delivery date
 
 Before deploying the delivery-date API to an existing database, apply the
