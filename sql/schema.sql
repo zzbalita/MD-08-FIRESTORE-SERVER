@@ -571,3 +571,9 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER trg_variations_sync_qty
   AFTER INSERT OR UPDATE OR DELETE ON product_variations
   FOR EACH ROW EXECUTE PROCEDURE sync_product_quantity();
+-- One read receipt per admin/staff account and incoming order.
+CREATE TABLE IF NOT EXISTS order_reads (
+  order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  reader_id UUID NOT NULL,
+  PRIMARY KEY (order_id, reader_id)
+);

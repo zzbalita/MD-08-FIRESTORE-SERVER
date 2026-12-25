@@ -3,6 +3,17 @@
 ## Already stable (database)
 Neon Postgres is live via `DATABASE_URL` in `.env` (Singapore).
 
+### Order notification history
+
+Apply the read receipt table before deploying the API, then publish both frontends.
+The store uses existing notification records. Each staff or admin reader starts with
+their eligible orders unread. Rolling back the apps can leave this table in place.
+
+```sh
+npx prisma db execute --schema prisma/schema.prisma --file sql/add_order_reads.sql
+npx prisma generate
+```
+
 ### Optional usable weight and package pricing
 
 For an existing finance table, add the nullable weight column before releasing the API.

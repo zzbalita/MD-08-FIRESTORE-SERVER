@@ -343,6 +343,7 @@ model Order {
   items         OrderItem[]
   payments      Payment[]
   notifications Notification[]
+  reads         OrderRead[]
 
   @@index([userId])
   @@index([status])
@@ -574,4 +575,13 @@ model FinanceEntry {
 
   @@index([day, createdAt])
   @@map("finance_entries")
+}
+
+model OrderRead {
+  orderId  String @map("order_id") @db.Uuid
+  readerId String @map("reader_id") @db.Uuid
+  order    Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@id([orderId, readerId])
+  @@map("order_reads")
 }
